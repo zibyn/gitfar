@@ -110,7 +110,7 @@ fn raw_terms() -> TextOptions {
     TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
             .set_tokenizer("raw")
-            .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            .set_index_option(IndexRecordOption::Basic),
     )
 }
 
@@ -1142,7 +1142,7 @@ impl Snapshot {
                         Occur::Must,
                         Box::new(TermQuery::new(
                             Term::from_field_text(self.f.tokens, token),
-                            IndexRecordOption::WithFreqsAndPositions,
+                            IndexRecordOption::Basic,
                         )),
                     ));
                 }
@@ -1162,7 +1162,7 @@ impl Snapshot {
                     Occur::Must,
                     Box::new(TermQuery::new(
                         Term::from_field_text(self.f.symbol_folded, &q.name_folded),
-                        IndexRecordOption::WithFreqsAndPositions,
+                        IndexRecordOption::Basic,
                     )),
                 ));
                 if let Some(owner_folded) = &q.owner_folded {
@@ -1170,7 +1170,7 @@ impl Snapshot {
                         Occur::Must,
                         Box::new(TermQuery::new(
                             Term::from_field_text(self.f.owner_folded, owner_folded),
-                            IndexRecordOption::WithFreqsAndPositions,
+                            IndexRecordOption::Basic,
                         )),
                     ));
                 }
@@ -1181,7 +1181,7 @@ impl Snapshot {
                     Box::new(BoostQuery::new(
                         Box::new(TermQuery::new(
                             Term::from_field_text(self.f.symbol, &q.name_exact),
-                            IndexRecordOption::WithFreqsAndPositions,
+                            IndexRecordOption::Basic,
                         )),
                         10.0,
                     )),
@@ -1192,7 +1192,7 @@ impl Snapshot {
                         Box::new(BoostQuery::new(
                             Box::new(TermQuery::new(
                                 Term::from_field_text(self.f.owner, owner_exact),
-                                IndexRecordOption::WithFreqsAndPositions,
+                                IndexRecordOption::Basic,
                             )),
                             10.0,
                         )),
@@ -1211,7 +1211,7 @@ impl Snapshot {
                 Box::new(BoostQuery::new(
                     Box::new(TermQuery::new(
                         Term::from_field_text(self.f.tokens, term),
-                        IndexRecordOption::WithFreqsAndPositions,
+                        IndexRecordOption::Basic,
                     )),
                     LITERAL_BOUNDARY_BOOST,
                 )),
@@ -1229,7 +1229,7 @@ impl Snapshot {
                 Occur::Must,
                 Box::new(TermQuery::new(
                     Term::from_field_text(self.f.tokens, term),
-                    IndexRecordOption::WithFreqsAndPositions,
+                    IndexRecordOption::Basic,
                 )),
             ));
         }
