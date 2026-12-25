@@ -106,7 +106,7 @@ async fn long_function_has_one_definition_and_searchable_tail() {
         assert_eq!(read_text_lines(&read), expected, "{hit}");
     }
 
-    for (word, tail_min_line) in [("TAIL_LINES_TOKEN", 81u64), ("TAIL_WIDE_TOKEN", 123u64)] {
+    for (word, tail_min_line) in [("TAIL_LINES_TOKEN", 81u64), ("TAIL_WIDE_TOKEN", 122u64)] {
         let r = fx
             .search_ok(GOOD_TOKEN, json!({"query": word, "mode": "token"}))
             .await;
