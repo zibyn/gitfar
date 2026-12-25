@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gitfar_proto::{Cursor, ErrorBody, ErrorCode, Params, Primitive, Request, Resume};
+use gitfar_proto::{Cursor, ErrorBody, ErrorCode, Primitive, PrimitiveResponse, Request, Resume};
 use gix::ObjectId;
 use tokio::sync::OwnedRwLockReadGuard;
 
@@ -27,33 +27,26 @@ use crate::http::TokenCtx;
 /// Hard cap on the UTF-8 bytes of a response's `text` (spec §2.2).
 const BYTE_CAP: usize = 64 * 1024;
 
-/// Runs one primitive request (fresh params or `{cursor}`) for the authenticated `token` and
-/// returns the serialized response object. Logs one request line and records request metrics.
+/// Runs one primitive request (fresh params or `{cursor}`) for the authenticated `token`.
+/// Logs one request line and records request metrics.
 pub async fn run(
     config: &ConfigHandle,
     cache: &Arc<RepoCache>,
     token: &TokenCtx,
     primitive: Primitive,
     body: serde_json::Value,
-) -> Result<serde_json::Value, ErrorBody> {
+) -> Result<PrimitiveResponse, ErrorBody> {
     let start = Instant::now();
     let mut log_fields = LogFields::default();
     let res = run_logged(config, cache, token, primitive, body, &mut log_fields).await;
     let elapsed = start.elapsed();
     let (code, commit, reason) = match &res {
-        Ok(v) => (
+        Ok(r) => (
             "ok".to_owned(),
-            v["resolved_commit"].as_str().map(str::to_owned),
-            v["truncated_reason"].as_str().map(str::to_owned),
+            Some(r.resolved_commit().to_owned()),
+            r.truncated_reason().and_then(|reason| enum_name(&reason)),
         ),
-        Err(e) => (
-            serde_json::to_value(e.error.code)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default(),
-            None,
-            None,
-        ),
+        Err(e) => (enum_name(&e.error.code).unwrap_or_default(), None, None),
     };
     let labels = vec![
         ("primitive", primitive.name().to_owned()),
@@ -99,14 +92,14 @@ async fn run_logged(
     primitive: Primitive,
     body: serde_json::Value,
     log_fields: &mut LogFields,
-) -> Result<serde_json::Value, ErrorBody> {
+) -> Result<PrimitiveResponse, ErrorBody> {
     let scope = token.scope.as_deref();
     // A fresh request is a resume from offset zero; a cursor carries the SHA it is pinned to.
     let (job, pinned) = match Request::parse(primitive, body)? {
-        Request::Fresh(p) => (fresh(p), None),
+        Request::Fresh(r) => (r, None),
         Request::Resume(c) => (c.resume, Some(c.resolved_commit)),
     };
-    let (repo, rev) = target(&job);
+    let (repo, rev) = job.target();
     log_fields.rev = rev.map(str::to_owned);
     let cfg = config.current();
     let deadline = Instant::now() + cfg.server.request_deadline;
@@ -138,7 +131,7 @@ async fn execute(
     rev: String,
     job: Resume,
     deadline: Instant,
-) -> Result<serde_json::Value, ErrorBody> {
+) -> Result<PrimitiveResponse, ErrorBody> {
     let git = cache.git().clone();
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
@@ -155,8 +148,7 @@ async fn execute(
         } = job
         {
             // `show` resolves its own rev: it may be an `a..b` range.
-            return serde_json::to_value(show::run(&repo, &git, params, byte_offset)?)
-                .map_err(internal);
+            return show::run(&repo, &git, params, byte_offset).map(PrimitiveResponse::Show);
         }
         let commit = repo
             .rev_parse_single(rev.as_str())
@@ -165,76 +157,41 @@ async fn execute(
             .ok_or_else(|| {
                 ErrorBody::new(ErrorCode::RevNotFound, format!("unknown revision {rev:?}"))
             })?;
-        let value = match job {
+        let response = match job {
             Resume::Read { params, next_line } => {
-                serde_json::to_value(read::run(&commit, params, next_line)?)
+                PrimitiveResponse::Read(read::run(&commit, params, next_line)?)
             }
             Resume::List { params, skipped } => {
-                serde_json::to_value(list::run(&commit, params, skipped)?)
+                PrimitiveResponse::List(list::run(&commit, params, skipped)?)
             }
             Resume::Log { params, skipped } => {
-                serde_json::to_value(log::run(&git, commit.id, params, skipped)?)
+                PrimitiveResponse::Log(log::run(&git, commit.id, params, skipped)?)
             }
             Resume::Blame { params, next_line } => {
-                serde_json::to_value(blame::run(&commit, &git, params, next_line)?)
+                PrimitiveResponse::Blame(blame::run(&commit, &git, params, next_line)?)
             }
             Resume::Grep { params, path, line } => {
-                serde_json::to_value(grep::run(&commit, params, (path, line), deadline)?)
+                PrimitiveResponse::Grep(grep::run(&commit, params, (path, line), deadline)?)
             }
             Resume::Show { .. } => unreachable!("show returned above"),
         };
-        value.map_err(internal)
+        Ok(response)
     })
     .await
     .map_err(internal)?
+}
+
+/// The wire name of a serialized enum value.
+fn enum_name<T: serde::Serialize>(v: &T) -> Option<String> {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
 }
 
 /// git CLI children running now and their limit (for `/metrics`).
 pub(crate) fn git_processes() -> (usize, usize) {
     let limit = cli::limit();
     (limit - cli::semaphore().available_permits(), limit)
-}
-
-fn fresh(p: Params) -> Resume {
-    match p {
-        Params::Read(p) => Resume::Read {
-            next_line: p.start_line.unwrap_or(1),
-            params: p,
-        },
-        Params::List(p) => Resume::List {
-            params: p,
-            skipped: 0,
-        },
-        Params::Grep(p) => Resume::Grep {
-            params: p,
-            path: String::new(),
-            line: 0,
-        },
-        Params::Log(p) => Resume::Log {
-            params: p,
-            skipped: 0,
-        },
-        Params::Show(p) => Resume::Show {
-            params: p,
-            byte_offset: 0,
-        },
-        Params::Blame(p) => Resume::Blame {
-            next_line: p.start_line,
-            params: p,
-        },
-    }
-}
-
-/// `(repo, rev)` of a job.
-fn target(job: &Resume) -> (&str, Option<&str>) {
-    match job {
-        Resume::Read { params: p, .. } => (&p.repo, p.rev.as_deref()),
-        Resume::Grep { params: p, .. } => (&p.repo, p.rev.as_deref()),
-        Resume::List { params: p, .. } => (&p.repo, p.rev.as_deref()),
-        Resume::Log { params: p, .. } => (&p.repo, p.rev.as_deref()),
-        Resume::Show { params: p, .. } => (&p.repo, Some(&p.rev)),
-        Resume::Blame { params: p, .. } => (&p.repo, p.rev.as_deref()),
-    }
 }
 
 /// The `next` cursor resuming `resume` on `commit`.

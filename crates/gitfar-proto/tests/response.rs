@@ -72,3 +72,51 @@ fn text_read_reports_total_lines_without_binary_flag() {
     .unwrap();
     assert_eq!(v, json!({ "total_lines": 7 }));
 }
+
+#[test]
+fn primitive_response_serializes_like_its_inner_response_and_exposes_fields() {
+    macro_rules! check {
+        ($variant:ident, $ty:ty, $meta:expr) => {{
+            let r: $ty = Response {
+                text: "body\n".into(),
+                resolved_commit: SHA.into(),
+                truncated: true,
+                truncated_reason: Some(TruncatedReason::Limit),
+                next: Some("CURSOR".into()),
+                meta: $meta,
+            };
+            let wrapped = PrimitiveResponse::$variant(r.clone());
+            assert_eq!(
+                serde_json::to_value(&wrapped).unwrap(),
+                serde_json::to_value(&r).unwrap()
+            );
+            assert_eq!(wrapped.text(), "body\n");
+            assert_eq!(wrapped.resolved_commit(), SHA);
+            assert!(wrapped.truncated());
+            assert_eq!(wrapped.truncated_reason(), Some(TruncatedReason::Limit));
+            assert_eq!(wrapped.next(), Some("CURSOR"));
+        }};
+    }
+    check!(Read, ReadResponse, ReadMeta::default());
+    check!(Grep, GrepResponse, GrepMeta::default());
+    check!(List, ListResponse, NoMeta {});
+    check!(Log, LogResponse, NoMeta {});
+    check!(Show, ShowResponse, NoMeta {});
+    check!(Blame, BlameResponse, NoMeta {});
+}
+
+#[test]
+fn untruncated_primitive_response_reports_no_reason_or_cursor() {
+    let r: ShowResponse = Response {
+        text: "abc\n".into(),
+        resolved_commit: SHA.into(),
+        truncated: false,
+        truncated_reason: None,
+        next: None,
+        meta: NoMeta {},
+    };
+    let wrapped = PrimitiveResponse::Show(r);
+    assert!(!wrapped.truncated());
+    assert_eq!(wrapped.truncated_reason(), None);
+    assert_eq!(wrapped.next(), None);
+}

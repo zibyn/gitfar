@@ -170,10 +170,15 @@ fn cursor_only_request_parses_to_resume() {
 #[test]
 fn request_without_cursor_parses_to_fresh_params() {
     let req = Request::parse(Primitive::Read, json!({ "repo": "r", "path": "a" })).unwrap();
-    let Request::Fresh(Params::Read(p)) = req else {
+    let Request::Fresh(Resume::Read {
+        params: p,
+        next_line,
+    }) = req
+    else {
         panic!("{req:?}")
     };
     assert_eq!((p.repo.as_str(), p.path.as_str()), ("r", "a"));
+    assert_eq!(next_line, 1);
     let err = Request::parse(Primitive::Read, json!({ "repo": "r" })).unwrap_err();
     assert_eq!(err.error.code, ErrorCode::InvalidArgument);
 }

@@ -42,6 +42,49 @@ pub enum Resume {
 }
 
 impl Resume {
+    /// Fresh `read` starting at `start_line` (or line 1).
+    pub fn read(params: ReadParams) -> Self {
+        Self::Read {
+            next_line: params.start_line.unwrap_or(1),
+            params,
+        }
+    }
+
+    /// Fresh `grep` before any match has been emitted.
+    pub fn grep(params: GrepParams) -> Self {
+        Self::Grep {
+            params,
+            path: String::new(),
+            line: 0,
+        }
+    }
+
+    /// Fresh `list` with no entries emitted yet.
+    pub fn list(params: ListParams) -> Self {
+        Self::List { params, skipped: 0 }
+    }
+
+    /// Fresh `log` with no commits emitted yet.
+    pub fn log(params: LogParams) -> Self {
+        Self::Log { params, skipped: 0 }
+    }
+
+    /// Fresh `show` from the first byte.
+    pub fn show(params: ShowParams) -> Self {
+        Self::Show {
+            params,
+            byte_offset: 0,
+        }
+    }
+
+    /// Fresh `blame` starting at `start_line`.
+    pub fn blame(params: BlameParams) -> Self {
+        Self::Blame {
+            next_line: params.start_line,
+            params,
+        }
+    }
+
     pub fn primitive(&self) -> Primitive {
         match self {
             Self::Read { .. } => Primitive::Read,
@@ -52,23 +95,24 @@ impl Resume {
             Self::Blame { .. } => Primitive::Blame,
         }
     }
-}
 
-/// A fresh request's params for any primitive.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Params {
-    Read(ReadParams),
-    Grep(GrepParams),
-    List(ListParams),
-    Log(LogParams),
-    Show(ShowParams),
-    Blame(BlameParams),
+    /// `(repo, rev)` this request targets.
+    pub fn target(&self) -> (&str, Option<&str>) {
+        match self {
+            Self::Read { params: p, .. } => (&p.repo, p.rev.as_deref()),
+            Self::Grep { params: p, .. } => (&p.repo, p.rev.as_deref()),
+            Self::List { params: p, .. } => (&p.repo, p.rev.as_deref()),
+            Self::Log { params: p, .. } => (&p.repo, p.rev.as_deref()),
+            Self::Show { params: p, .. } => (&p.repo, Some(&p.rev)),
+            Self::Blame { params: p, .. } => (&p.repo, p.rev.as_deref()),
+        }
+    }
 }
 
 /// A primitive request body: either fresh params or exactly `{"cursor": "…"}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    Fresh(Params),
+    Fresh(Resume),
     Resume(Cursor),
 }
 
@@ -96,15 +140,15 @@ impl Request {
         fn from<P: serde::de::DeserializeOwned>(v: serde_json::Value) -> serde_json::Result<P> {
             serde_json::from_value(v)
         }
-        let params = match primitive {
-            Primitive::Read => from(body).map(Params::Read),
-            Primitive::Grep => from(body).map(Params::Grep),
-            Primitive::List => from(body).map(Params::List),
-            Primitive::Log => from(body).map(Params::Log),
-            Primitive::Show => from(body).map(Params::Show),
-            Primitive::Blame => from(body).map(Params::Blame),
+        let resume = match primitive {
+            Primitive::Read => from(body).map(Resume::read),
+            Primitive::Grep => from(body).map(Resume::grep),
+            Primitive::List => from(body).map(Resume::list),
+            Primitive::Log => from(body).map(Resume::log),
+            Primitive::Show => from(body).map(Resume::show),
+            Primitive::Blame => from(body).map(Resume::blame),
         };
-        params.map(Self::Fresh).map_err(|e| invalid(e.to_string()))
+        resume.map(Self::Fresh).map_err(|e| invalid(e.to_string()))
     }
 }
 
