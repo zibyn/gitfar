@@ -111,8 +111,10 @@ async fn words_prefer_multipliers_and_same_file_postponement() {
             b"pub fn refund_retry() { let refund = 1; let retry = 2; let value = 3; }\n",
         ),
         (
+            // The test doc has a higher raw BM25 score (repeated name and body occurrences), so
+            // only the default implementation preference factor makes the implementation win.
             "tests/case_test.rs",
-            b"pub fn refund_retry() { let refund = 1; let retry = 2; let other = 3; }\n",
+            b"pub fn refund_retry_refund_retry() { let refund = 1; let refund = 2; let retry = 3; let retry = 4; }\n",
         ),
     ];
     let repos: Vec<support::RepoSpec<'_>> = vec![(PREF_REPO, &files)];
