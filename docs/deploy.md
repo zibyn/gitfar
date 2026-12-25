@@ -181,7 +181,7 @@ claude mcp add --transport http gitfar https://gitfar.example.com/mcp \
 
 ```sh
 cargo build --release --locked -p gitfar -p gitfard
-cargo test --release --locked -p gitfard --test search_eval -- --ignored --nocapture --test-threads=1
+cargo test --release --locked -p gitfard --features search-eval --test search_eval -- --ignored --nocapture --test-threads=1
 ```
 
 原始脱敏测量写到临时目录（可用 `GITFAR_EVAL_OUT` 指定）；`--nocapture` 输出每阶段指标、失败结论与 `verdict`。合成结果只用于验证机制与相对成本，**不能**代表真实语料检索质量或生产容量；报告单独列出真实样本表与未验证项，并给出基于实测的 `trigrams` 建议（当前不自动修改配置）。
