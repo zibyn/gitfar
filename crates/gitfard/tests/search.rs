@@ -618,7 +618,7 @@ async fn index_respects_text_exclusions_line_splitting_and_budgets() {
         .collect();
     assert_eq!(
         coords,
-        BTreeSet::from([("ok.rs", 1, 80), ("ok.rs", 81, 81), ("wide.rs", 1, 32),]),
+        BTreeSet::from([("ok.rs", 1, 80), ("ok.rs", 81, 81), ("wide.rs", 1, 31),]),
         "{r}"
     );
     assert_eq!(r["diagnostics"]["warnings"], json!([]), "{r}");
