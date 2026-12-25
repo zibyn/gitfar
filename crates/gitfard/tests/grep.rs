@@ -70,6 +70,7 @@ impl Fx {
         w("a-b", b"hello dash\n");
         w("a.b", b"hello dot\n");
         w("a/c", b"hello slash\n");
+        w("bre.txt", b"foo\nbar\na|b\nfoo\\|bar\n");
         w(
             "long.txt",
             format!("hello {}\n", "x".repeat(2000)).as_bytes(),
@@ -398,4 +399,67 @@ async fn bad_patterns_globs_and_limits_are_invalid_argument() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}");
         assert_eq!(r["error"]["code"], "invalid_argument");
     }
+}
+
+#[tokio::test]
+async fn bre_alternation_is_rejected_and_fixed_string_is_literal() {
+    let fx = Fx::new();
+    let (status, r) = fx
+        .call(json!({ "repo": REPO, "pattern": r"foo\|bar" }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{r}");
+    assert_eq!(r["error"]["code"], "invalid_argument");
+    assert!(
+        r["error"]["message"].as_str().unwrap().contains("foo|bar"),
+        "{r}"
+    );
+
+    // fixed_string searches the BRE-looking text literally.
+    let (status, r) = fx
+        .call(json!({ "repo": REPO, "pattern": r"foo\|bar", "fixed_string": true, "output_mode": "files" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["text"], "bre.txt\n");
+    let (_, r) = fx
+        .call(grep(
+            json!({ "pattern": r"foo\|bar", "fixed_string": true }),
+        ))
+        .await;
+    assert_eq!(r["text"], fx.git_grep(&["-F", "-e", r"foo\|bar"], &SMALL));
+
+    // ERE alternation, literal `|`, `[\|]` and `a\\|b` are unaffected.
+    for pattern in ["foo|bar", "[|]", r"[\|]", r"a\\|b"] {
+        let (status, r) = fx.call(json!({ "repo": REPO, "pattern": pattern })).await;
+        assert_eq!(status, StatusCode::OK, "{pattern}: {r}");
+    }
+    let (_, r) = fx.call(grep(json!({ "pattern": "foo|bar" }))).await;
+    assert_eq!(r["text"], fx.git_grep(&["-e", "foo|bar"], &SMALL));
+}
+
+#[tokio::test]
+async fn path_prefixes_descend_to_subtrees_and_merge() {
+    async fn files(fx: &Fx, prefixes: &[&str]) -> String {
+        let (status, r) = fx
+            .call(json!({
+                "repo": REPO,
+                "pattern": "hello",
+                "path": prefixes,
+                "output_mode": "files",
+                "exclude": ["big/**", "long.txt", "huge.txt"],
+            }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        r["text"].as_str().unwrap().to_owned()
+    }
+    let fx = Fx::new();
+    assert_eq!(files(&fx, &["src/sub/a.txt"]).await, "src/sub/a.txt\n");
+    assert_eq!(
+        files(&fx, &["src", "src/sub"]).await,
+        "src/main.rs\nsrc/sub/a.txt\n"
+    );
+    assert_eq!(
+        files(&fx, &["a", "src"]).await,
+        "a/c\nsrc/main.rs\nsrc/sub/a.txt\n"
+    );
+    assert_eq!(files(&fx, &["nope"]).await, "");
 }
