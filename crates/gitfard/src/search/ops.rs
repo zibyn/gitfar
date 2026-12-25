@@ -107,6 +107,12 @@ fn gen_path(cache_dir: &Path, name: &str) -> PathBuf {
     gens_dir(cache_dir).join(name)
 }
 
+fn generation_number(name: &str) -> u64 {
+    name.strip_prefix("gen-")
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0)
+}
+
 fn next_number(cache_dir: &Path) -> u64 {
     let mut max = 0u64;
     if let Ok(entries) = fs::read_dir(gens_dir(cache_dir)) {
@@ -272,7 +278,7 @@ pub fn recover(cache_dir: &Path) {
             (name.starts_with("gen-") && is_generation_dir(&e.path())).then_some(name)
         })
         .collect();
-    names.sort();
+    names.sort_by_key(|name| generation_number(name));
 
     let link_name = if is_link {
         link_target_name(cache_dir, &link).filter(|n| is_generation_dir(&gen_path(cache_dir, n)))

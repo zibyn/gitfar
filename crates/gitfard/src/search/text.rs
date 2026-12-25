@@ -104,7 +104,10 @@ pub struct FileSegments {
 struct Line {
     start: usize,
     end: usize,
+    /// Characters excluding line endings, used for the single-line limit.
     chars: usize,
+    /// Characters including line endings, used for the segment budget.
+    size: usize,
 }
 
 fn line_index(text: &str) -> Vec<Line> {
@@ -116,6 +119,7 @@ fn line_index(text: &str) -> Vec<Line> {
             start,
             end,
             chars: line_chars(chunk),
+            size: chunk.chars().count(),
         });
         start = end;
     }
@@ -131,7 +135,7 @@ fn chunk_ranges(lines: &[Line], range: Range<usize>) -> Vec<(usize, usize)> {
         let mut chars = 0usize;
         while last < range.end {
             let n_lines = last - first + 1;
-            let line_chars = lines[last].chars;
+            let line_chars = lines[last].size;
             if n_lines > MAX_SEGMENT_LINES || chars + line_chars > MAX_SEGMENT_CHARS {
                 break;
             }
@@ -213,9 +217,9 @@ fn push_definition_segments(
     }
 }
 
-/// Splits a file into segments of at most 80 lines and 3,200 characters, preserving line
-/// endings and line numbers. Extracted definitions use syntax/line ranges and the remaining
-/// lines are filled lexically. Excluded files return the recorded reason.
+/// Splits a file into segments of at most 80 lines and 3,200 characters (including line
+/// endings), preserving line endings and line numbers. Extracted definitions use syntax/line
+/// ranges and the remaining lines are filled lexically. Excluded files return the recorded reason.
 pub fn segments(path: &str, blob_oid: &str, data: &[u8]) -> Result<FileSegments, Skip> {
     if path.is_empty() || path.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(Skip::UnreadablePath);

@@ -17,6 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -51,6 +52,9 @@ pub struct RepoCache {
     next_tmp: AtomicU64,
     state: Mutex<State>,
     locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    /// One ref-promotion critical section per repo, so an older fetch cannot interleave with a
+    /// newer one between its current-access check and its ref transaction.
+    promotions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     fresh: Mutex<HashMap<String, Freshness>>,
     config: Arc<ConfigHandle>,
     /// One 淘汰 pass at a time, so concurrent passes don't each evict for the same overrun.
@@ -100,9 +104,26 @@ pub enum Readiness {
 struct Freshness {
     /// One record per access method seen since the repo was last cloned.
     attempts: Vec<(Access, Attempt)>,
+    /// The access method selected by the latest request for this repo.
+    selected: Option<Access>,
+    /// Incremented whenever the selected access method changes, so in-flight work from an
+    /// earlier selection cannot record a result for the new one.
+    epoch: u64,
 }
 
 impl Freshness {
+    /// Records `access` as the access method selected for the next request. Switching away from
+    /// the previously selected method drops its verification, so switching back must verify
+    /// again. Leaving it selected leaves its verification untouched.
+    fn select(&mut self, access: &Access) {
+        if self.selected.as_ref() == Some(access) {
+            return;
+        }
+        self.selected = Some(access.clone());
+        self.epoch += 1;
+        self.attempts.clear();
+    }
+
     fn entry(&mut self, access: &Access) -> &mut Attempt {
         if let Some(i) = self.attempts.iter().position(|(a, _)| a == access) {
             return &mut self.attempts[i].1;
@@ -117,6 +138,10 @@ impl Freshness {
             .find(|(a, _)| a == access)
             .map(|(_, a)| a)
     }
+
+    fn is_current(&self, access: &Access, epoch: u64) -> bool {
+        self.selected.as_ref() == Some(access) && self.epoch == epoch
+    }
 }
 
 #[derive(Default)]
@@ -125,10 +150,17 @@ struct Attempt {
     checked: Option<Instant>,
     /// Last successful fetch (or clone) under this access.
     fetched: Option<Instant>,
-    /// The singleflight fetch in progress for this access: started, and a flag flipped when done.
-    running: Option<(Instant, watch::Receiver<bool>)>,
+    /// The singleflight fetch in progress for this access: started, how it ended, and the
+    /// selection epoch it belongs to.
+    running: Option<(Instant, watch::Receiver<Option<bool>>, u64)>,
     /// 凭证失效: the last fetch under this access failed authentication.
     invalid: bool,
+}
+
+impl Attempt {
+    fn verified(&self) -> bool {
+        !self.invalid && self.fetched.is_some()
+    }
 }
 
 #[derive(Default)]
@@ -175,6 +207,7 @@ impl RepoCache {
             next_tmp: AtomicU64::new(0),
             state: Mutex::default(),
             locks: Mutex::default(),
+            promotions: Mutex::default(),
             fresh: Mutex::default(),
             upstream: UpstreamLimits::new(config.clone()),
             config,
@@ -333,7 +366,11 @@ impl RepoCache {
                 Err(_) => return Err(self.warming(url)),
             }
         }
-        self.refresh(url, cred).await;
+        let refreshed = self.refresh(url, cred).await;
+        if refreshed && path.exists() {
+            touch(&path.join(TOUCH_FILE));
+            return Ok(path);
+        }
         match self.readiness(url, cred) {
             Readiness::Ready => {
                 touch(&path.join(TOUCH_FILE));
@@ -358,10 +395,18 @@ impl RepoCache {
             return Readiness::Pending;
         }
         let access = Access::of(cred);
-        self.fresh_state(url, |f| match f.get(&access) {
-            Some(a) if a.invalid => Readiness::Invalid,
-            Some(a) if a.fetched.is_some() => Readiness::Ready,
-            _ => Readiness::Pending,
+        let configured = self.configured_access(url);
+        self.fresh_state(url, |f| {
+            // Only the currently configured access method selects which verification is
+            // authoritative; a late request under an older snapshot must not displace it.
+            if configured.as_ref() == Some(&access) {
+                f.select(&access);
+            }
+            match f.get(&access) {
+                Some(a) if a.invalid => Readiness::Invalid,
+                Some(a) if a.fetched.is_some() => Readiness::Ready,
+                _ => Readiness::Pending,
+            }
         })
     }
 
@@ -387,13 +432,13 @@ impl RepoCache {
     /// Fetches a cached repo whose branch TTL has expired, waiting at most `fetch_timeout` from
     /// the fetch's start; on timeout or failure the old refs stay and the fetch carries on.
     /// Concurrent callers share one fetch. Also drives background refresh of the 预热列表.
-    pub async fn refresh(self: &Arc<Self>, url: &str, cred: Option<&Credential>) {
+    pub async fn refresh(self: &Arc<Self>, url: &str, cred: Option<&Credential>) -> bool {
         let ttl = self.branch_ttl();
         let access = Access::of(cred);
         self.fetch_if(url, cred, access, |a| {
             a.invalid || a.checked.is_none_or(|t| t.elapsed() >= ttl)
         })
-        .await;
+        .await
     }
 
     /// For a rev that did not resolve: fetches (as [`RepoCache::refresh`]) unless the last
@@ -401,10 +446,11 @@ impl RepoCache {
     /// the resolution once.
     pub async fn refetch_for_unknown_rev(self: &Arc<Self>, url: &str, cred: Option<&Credential>) {
         let access = Access::of(cred);
-        self.fetch_if(url, cred, access, |a| {
-            a.invalid || a.fetched.is_none_or(|t| t.elapsed() >= REV_REFETCH_AFTER)
-        })
-        .await;
+        let _ = self
+            .fetch_if(url, cred, access, |a| {
+                a.invalid || a.fetched.is_none_or(|t| t.elapsed() >= REV_REFETCH_AFTER)
+            })
+            .await;
     }
 
     fn fresh_state<T>(&self, url: &str, f: impl FnOnce(&mut Freshness) -> T) -> T {
@@ -416,38 +462,63 @@ impl RepoCache {
             .or_default())
     }
 
+    /// The access method currently selected for `url` by the live config.
+    fn configured_access(&self, url: &str) -> Option<Access> {
+        authorize(&self.config(), None, url).ok().map(Access::of)
+    }
+
+    /// Whether a fetch started under `access` at `epoch` is still the live, selected access.
+    fn access_is_current(&self, url: &str, access: &Access, epoch: u64) -> bool {
+        self.configured_access(url).as_ref() == Some(access)
+            && self.fresh_state(url, |f| f.is_current(access, epoch))
+    }
+
     async fn fetch_if(
         self: &Arc<Self>,
         url: &str,
         cred: Option<&Credential>,
         access: Access,
         due: impl FnOnce(&Attempt) -> bool,
-    ) {
+    ) -> bool {
         if !self.path(url).exists() {
-            return;
+            return false;
         }
         let cooling = self.upstream.cooling(host(url), Instant::now());
-        let running = self.fresh_state(url, |f| {
+        let configured = self.configured_access(url);
+        let (running, verified) = self.fresh_state(url, |f| {
+            if configured.as_ref() == Some(&access) {
+                f.select(&access);
+            }
+            let epoch = f.epoch;
             let a = f.entry(&access);
+            let verified = a.verified();
             if a.running.is_none() && !cooling && due(a) {
-                let (tx, rx) = watch::channel(false);
-                a.running = Some((Instant::now(), rx));
+                let (tx, rx) = watch::channel(None);
+                a.running = Some((Instant::now(), rx, epoch));
                 let (this, url, cred, access) =
                     (self.clone(), url.to_owned(), cred.cloned(), access.clone());
                 tokio::spawn(async move {
-                    this.fetch(&url, cred.as_ref(), access).await;
-                    tx.send_replace(true);
+                    let ok = this.fetch(&url, cred.as_ref(), access, epoch).await;
+                    tx.send_replace(Some(ok));
                 });
             }
-            a.running.clone()
+            (a.running.clone(), verified)
         });
-        if let Some((started, mut done)) = running {
-            let deadline = started + self.fetch_timeout();
-            let _ = timeout_at(deadline.into(), done.wait_for(|d| *d)).await;
-        }
+        let Some((started, mut done, _)) = running else {
+            return verified;
+        };
+        let deadline = started + self.fetch_timeout();
+        let result = timeout_at(deadline.into(), done.wait_for(|d| d.is_some())).await;
+        matches!(result, Ok(Ok(d)) if *d == Some(true))
     }
 
-    async fn fetch(self: &Arc<Self>, url: &str, cred: Option<&Credential>, access: Access) {
+    async fn fetch(
+        self: &Arc<Self>,
+        url: &str,
+        cred: Option<&Credential>,
+        access: Access,
+        epoch: u64,
+    ) -> bool {
         let path = self.path(url);
         let lock = self.lock(url);
         let res = {
@@ -456,26 +527,65 @@ impl RepoCache {
             // The host may have started cooling while we waited. Skipped, not failed: the first
             // request after the cooldown fetches as usual.
             if self.upstream.cooling(host(url), Instant::now()) {
-                self.fresh_state(url, |f| f.entry(&access).running = None);
-                return;
+                if self.access_is_current(url, &access, epoch) {
+                    self.fresh_state(url, |f| {
+                        if let Some(a) = f.attempts.iter_mut().find(|(a, _)| a == &access) {
+                            a.1.running = None;
+                        }
+                    });
+                }
+                return false;
             }
             let remote = self.git.remote(url);
+            // Fetch into a private ref namespace first; a fetch that became stale while it ran
+            // must never overwrite refs already promoted by a newer access method.
+            let fetch_id = self.next_tmp.fetch_add(1, Ordering::Relaxed);
+            let temp = format!("refs/gitfar/fetch/{fetch_id}");
             let mut fetch = self.git.command(cred);
             fetch.arg("-C").arg(&path).args([
                 "fetch",
                 "-q",
                 "--prune",
+                "--no-tags",
                 "--no-write-fetch-head",
                 "--",
                 &remote,
                 // A bare clone has no fetch refspec of its own.
-                "+refs/heads/*:refs/heads/*",
-                "+refs/tags/*:refs/tags/*",
+                &format!("+refs/heads/*:{temp}/heads/*"),
+                &format!("+refs/tags/*:{temp}/tags/*"),
             ]);
-            let res = run(fetch).await;
-            if res.is_ok() {
-                self.follow_head(&path, &remote, cred).await;
-            }
+            let res = match run(fetch).await {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    let head = if self.access_is_current(url, &access, epoch) {
+                        self.remote_head(&remote, cred).await
+                    } else {
+                        None
+                    };
+                    let gate = self.promotion_lock(url);
+                    let _promote = gate.lock().await;
+                    let current = path.exists() && self.access_is_current(url, &access, epoch);
+                    if !current {
+                        if let Err(e) = self.cleanup_temp_refs(&path, &temp).await {
+                            tracing::warn!(url, error = %e, "cleaning superseded fetch refs failed");
+                        }
+                        Ok(())
+                    } else {
+                        match self.promote_refs(&path, &temp).await {
+                            Ok(()) => {
+                                if let Some(head) = head {
+                                    self.set_head(&path, &head).await;
+                                }
+                                self.write_commit_graph(&path).await
+                            }
+                            Err(e) => {
+                                let _ = self.cleanup_temp_refs(&path, &temp).await;
+                                Err(e)
+                            }
+                        }
+                    }
+                }
+            };
             self.record(url, &res);
             let ok = if res.is_ok() { "ok" } else { "error" };
             METRICS
@@ -492,10 +602,7 @@ impl RepoCache {
                     g.inc();
                 }
             }
-            match res {
-                Ok(()) => self.write_commit_graph(&path).await,
-                Err(e) => Err(e),
-            }
+            res
         };
         if res.is_ok() && count_packs(&path) > MAX_PACKS {
             let _write = lock.write().await;
@@ -523,44 +630,139 @@ impl RepoCache {
             Ok(()) => tracing::info!(url, "fetched"),
             Err(e) => tracing::warn!(url, error = %e, auth_failed, "fetch failed"),
         }
-        self.fresh_state(url, |f| {
-            let a = f.entry(&access);
-            let now = Instant::now();
-            a.checked = Some(now);
-            a.running = None;
-            if res.is_ok() {
-                a.fetched = Some(now);
-                a.invalid = false;
-            } else if auth_failed {
-                a.invalid = true;
-            }
-        });
-        if res.is_ok() {
+        let current = self.access_is_current(url, &access, epoch) && {
+            self.fresh_state(url, |f| {
+                let a = f.entry(&access);
+                let now = Instant::now();
+                a.checked = Some(now);
+                a.running = None;
+                if res.is_ok() {
+                    a.fetched = Some(now);
+                    a.invalid = false;
+                } else if auth_failed {
+                    a.invalid = true;
+                }
+                true
+            })
+        };
+        if res.is_ok() && current {
             self.schedule_search_repo(url);
         }
+        res.is_ok()
     }
 
-    /// Points HEAD at the upstream default branch, which a fetch alone never moves (§4.5).
-    /// Best effort: on failure HEAD stays as it was.
-    async fn follow_head(&self, repo: &Path, remote: &str, cred: Option<&Credential>) {
+    /// One promotion critical section per repo URL.
+    fn promotion_lock(&self, url: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut promotions = self.promotions.lock().unwrap();
+        promotions.entry(url.to_owned()).or_default().clone()
+    }
+
+    /// Runs `git for-each-ref` for the given prefixes, returning `(refname, objectname)`.
+    async fn list_refs(
+        &self,
+        repo: &Path,
+        patterns: &[&str],
+    ) -> Result<Vec<(String, String)>, GitError> {
+        let mut c = self.git.command(None);
+        c.arg("-C")
+            .arg(repo)
+            .args(["for-each-ref", "--format=%(objectname) %(refname)"]);
+        for p in patterns {
+            c.arg(p);
+        }
+        let out = run_out(c).await?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| {
+                let (oid, name) = l.split_once(' ')?;
+                Some((name.to_owned(), oid.to_owned()))
+            })
+            .collect())
+    }
+
+    /// Atomically replaces `refs/heads/*` and `refs/tags/*` from the fetched private namespace
+    /// and removes the private refs. Must be called under the repo's promotion lock after the
+    /// fetch was confirmed current.
+    async fn promote_refs(&self, repo: &Path, temp: &str) -> Result<(), GitError> {
+        let heads = format!("{temp}/heads");
+        let tags = format!("{temp}/tags");
+        let fetched = self.list_refs(repo, &[&heads, &tags]).await?;
+        let local = self.list_refs(repo, &["refs/heads", "refs/tags"]).await?;
+        let mut ops = String::new();
+        let mut updated = std::collections::HashSet::new();
+        for (name, oid) in &fetched {
+            let target = if let Some(rest) = name.strip_prefix(&format!("{heads}/")) {
+                format!("refs/heads/{rest}")
+            } else if let Some(rest) = name.strip_prefix(&format!("{tags}/")) {
+                format!("refs/tags/{rest}")
+            } else {
+                continue;
+            };
+            ops.push_str(&format!("update {target} {oid}\n"));
+            updated.insert(target);
+        }
+        for (name, _) in &local {
+            if !updated.contains(name) {
+                ops.push_str(&format!("delete {name}\n"));
+            }
+        }
+        for (name, _) in &fetched {
+            ops.push_str(&format!("delete {name}\n"));
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let input = format!("start\n{ops}prepare\ncommit\n");
+        let mut c = self.git.command(None);
+        c.arg("-C").arg(repo).args(["update-ref", "--stdin"]);
+        run_with_input(c, &input).await
+    }
+
+    /// Removes a superseded fetch's private refs without touching `refs/heads/*` or tags.
+    async fn cleanup_temp_refs(&self, repo: &Path, temp: &str) -> Result<(), GitError> {
+        let heads = format!("{temp}/heads");
+        let tags = format!("{temp}/tags");
+        let refs = self.list_refs(repo, &[&heads, &tags]).await?;
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let mut ops = String::from("start\n");
+        for (name, _) in refs {
+            ops.push_str(&format!("delete {name}\n"));
+        }
+        ops.push_str("prepare\ncommit\n");
+        let mut c = self.git.command(None);
+        c.arg("-C").arg(repo).args(["update-ref", "--stdin"]);
+        run_with_input(c, &ops).await
+    }
+
+    /// The upstream default branch HEAD points at, read over the network.
+    async fn remote_head(&self, remote: &str, cred: Option<&Credential>) -> Option<String> {
         let mut ls = self.git.command(cred);
         ls.args(["ls-remote", "--symref", "--", remote, "HEAD"]);
         let out = match run_out(ls).await {
             Ok(out) => out,
-            Err(e) => return tracing::warn!(remote, error = %e, "reading upstream HEAD failed"),
+            Err(e) => {
+                tracing::warn!(remote, error = %e, "reading upstream HEAD failed");
+                return None;
+            }
         };
         let out = String::from_utf8_lossy(&out);
-        let Some(head) = out.lines().find_map(|l| {
-            l.strip_prefix("ref: ")?
-                .strip_suffix("\tHEAD")
-                .filter(|r| r.starts_with("refs/heads/"))
-        }) else {
-            return;
-        };
+        out.lines()
+            .find_map(|l| {
+                l.strip_prefix("ref: ")?
+                    .strip_suffix("\tHEAD")
+                    .filter(|r| r.starts_with("refs/heads/"))
+            })
+            .map(str::to_owned)
+    }
+
+    /// Points HEAD at the upstream default branch, which a fetch alone never moves (§4.5).
+    async fn set_head(&self, repo: &Path, head: &str) {
         let mut set = self.git.command(None);
         set.arg("-C").arg(repo).args(["symbolic-ref", "HEAD", head]);
         if let Err(e) = run(set).await {
-            tracing::warn!(remote, head, error = %e, "updating HEAD failed");
+            tracing::warn!(repo = %repo.display(), head, error = %e, "updating HEAD failed");
         }
     }
 
@@ -661,12 +863,16 @@ impl RepoCache {
                     // discards any verification from before the re-clone.
                     let now = Instant::now();
                     let access = Access::of(job.cred.as_ref());
-                    this.fresh_state(&job.url, |f| {
-                        *f = Freshness::default();
-                        let a = f.entry(&access);
-                        a.checked = Some(now);
-                        a.fetched = Some(now);
-                    });
+                    if this.configured_access(&job.url).as_ref() == Some(&access) {
+                        this.fresh_state(&job.url, |f| {
+                            *f = Freshness::default();
+                            f.selected = Some(access.clone());
+                            f.epoch = 1;
+                            let a = f.entry(&access);
+                            a.checked = Some(now);
+                            a.fetched = Some(now);
+                        });
+                    }
                 }
                 {
                     let mut st = this.state.lock().unwrap();
@@ -675,9 +881,9 @@ impl RepoCache {
                     this.pump(&mut st);
                 }
                 if res.is_ok() && this.config().search.is_enabled() {
+                    // Queue publication before waking waiters; do not wait for the global index
+                    // queue, which may be busy with many other repos.
                     this.schedule_search_repo(&job.url);
-                    // Warm callers see the initial publication for the freshly cloned repo.
-                    this.search_index().wait_idle().await;
                 }
                 job.done.send_replace(Some(res));
                 this.evict().await;
@@ -941,6 +1147,14 @@ impl RepoCache {
             locks.remove(url);
         }
         drop(locks);
+        let mut promotions = self.promotions.lock().unwrap();
+        if promotions
+            .get(url)
+            .is_some_and(|p| Arc::strong_count(p) == 1)
+        {
+            promotions.remove(url);
+        }
+        drop(promotions);
         self.schedule_search_repo(url);
     }
 }
@@ -957,6 +1171,28 @@ pub struct DiskStatus {
     pub warm_list_over_budget: bool,
     /// Bytes held by persistent search index directories (active, building, rollback).
     pub index_bytes: u64,
+}
+
+/// Runs a git command whose stdin carries `input`, classifying failure like [`run`].
+async fn run_with_input(mut c: tokio::process::Command, input: &str) -> Result<(), GitError> {
+    use tokio::io::AsyncWriteExt;
+
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(GitError::msg)?;
+    let mut stdin = child.stdin.take().unwrap();
+    let write = async move {
+        let _ = stdin.write_all(input.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    };
+    let wait = child.wait_with_output();
+    let (_, out) = tokio::join!(write, wait);
+    let out = out.map_err(GitError::msg)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(GitError::from_stderr(&String::from_utf8_lossy(&out.stderr)))
 }
 
 /// Why a clone failed, as the clone queue acts on it.

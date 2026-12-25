@@ -166,6 +166,61 @@ async fn search_status(fx: &Fixture) -> serde_json::Value {
     v["search"].clone()
 }
 
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap().flatten() {
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn restart_recovery_picks_highest_generation_numerically() {
+    let repos: Vec<support::RepoSpec<'_>> =
+        vec![(ALPHA, &[("src/a.rs", b"const A: &str = \"ALPHA_WORD\";\n")])];
+    let spec = ConfigSpec::new(&["example.com/acme"], &[ALPHA]).search_repos(Some(&[ALPHA]));
+    let fx = Fixture::new(&repos, spec);
+    fx.warm(GOOD_TOKEN, ALPHA).await;
+    let active = search_status(&fx).await["generation"]
+        .as_str()
+        .expect("active generation")
+        .to_owned();
+
+    // Both the active symlink and the manifest are unusable after an unclean stop, leaving only
+    // the complete generation directories; gen-10 is newer than gen-9 but sorts before it as text.
+    let fx = fx
+        .reopen_cache_after(|cache_dir| {
+            let gens = cache_dir.join("search.generations");
+            let source = gens.join(&active);
+            copy_dir(&source, &gens.join("gen-9"));
+            copy_dir(&source, &gens.join("gen-10"));
+            std::fs::remove_file(cache_dir.join("search")).unwrap();
+            std::fs::remove_file(cache_dir.join("search.manifest.json")).unwrap();
+        })
+        .await;
+
+    let status = search_status(&fx).await;
+    assert_eq!(
+        status["generation"], "gen-10",
+        "recovery must pick the highest numeric generation: {status}"
+    );
+    fx.cache.refresh(ALPHA, None).await;
+    fx.cache.schedule_search_reconcile();
+    fx.cache.search_index().wait_idle().await;
+    let r = fx
+        .search_ok(
+            GOOD_TOKEN,
+            serde_json::json!({"mode": "token", "query": "ALPHA_WORD"}),
+        )
+        .await;
+    assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["hits"][0]["repo"], ALPHA, "{r}");
+}
+
 fn metric(text: &str, series: &str) -> Option<f64> {
     text.lines().find_map(|line| {
         let rest = line.strip_prefix(series)?.strip_prefix(' ')?;
