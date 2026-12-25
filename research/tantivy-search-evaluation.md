@@ -1,6 +1,6 @@
 # 工单 12：对照千仓检索质量、更新成本和单仓回归
 
-评测入口：`crates/gitfard/tests/search_eval.rs`（夹具/辅助在 `crates/gitfard/tests/support/eval.rs`）。本报告由 2026-12-25 在 `feat/tantivy-search` 当前 HEAD（`4e7b269`）上于本机实际运行 `cargo test --release --locked -p gitfard --test search_eval -- --ignored --nocapture --test-threads=1` 重新生成，原始脱敏 JSON 保存在临时目录 `/tmp/gitfar-search-eval-1176164/`（不提交）。合成语料只验证机制和相对成本，**不当作真实检索质量或生产容量**；真实样本表单列在第 5 节，当前未提供真实标注语料。
+评测入口：`crates/gitfard/tests/search_eval.rs`（夹具/辅助在 `crates/gitfard/tests/support/eval.rs`）。本报告由 2026-12-25 在 `feat/tantivy-search` 当前 HEAD（`4e7b269`）上于本机实际运行 `cargo test --release --locked -p gitfard --features search-eval --test search_eval -- --ignored --nocapture --test-threads=1` 重新生成，原始脱敏 JSON 保存在临时目录 `/tmp/gitfar-search-eval-1176164/`（不提交）。合成语料只验证机制和相对成本，**不当作真实检索质量或生产容量**；真实样本表单列在第 5 节，当前未提供真实标注语料。
 
 ## 1. 结论与上线建议
 
@@ -35,7 +35,7 @@
 - 运行命令（Verify）：
   ```sh
   cargo build --release --locked -p gitfar -p gitfard
-  cargo test --release --locked -p gitfard --test search_eval -- --ignored --nocapture --test-threads=1
+  cargo test --release --locked -p gitfard --features search-eval --test search_eval -- --ignored --nocapture --test-threads=1
   cargo fmt --all --check
   cargo clippy --locked --all-targets -- -D warnings
   ```
@@ -276,7 +276,7 @@
 ## 6. 复现与文件
 
 - 夹具与观测入口：`crates/gitfard/tests/search_eval.rs`、`crates/gitfard/tests/support/eval.rs`；`crates/gitfard/src/search/` 仅新增离线观测（`eval_summary`、`observe` 与 `pre_rerank` 字段），HTTP/MCP 契约与授权/预算路径不变。
-- 评测命令：`cargo build --release --locked -p gitfar -p gitfard`；`cargo test --release --locked -p gitfard --test search_eval -- --ignored --nocapture --test-threads=1`。
+- 评测命令：`cargo build --release --locked -p gitfar -p gitfard`；`cargo test --release --locked -p gitfard --features search-eval --test search_eval -- --ignored --nocapture --test-threads=1`；离线观测入口仅在 `search-eval` feature 下编译。
 - 原始结果位于临时目录（本次 `/tmp/gitfar-search-eval-1176164/`）；`GITFAR_EVAL_OUT` 可指定输出目录；不写入 `bench/`。
 
 ## 附录：合成提交清单（1001 个仓库，固定种子与固定提交日期）

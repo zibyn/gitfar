@@ -2,7 +2,7 @@
 //! synthetic 1,000-repository benchmark. Both tests are ignored so normal suites stay fast:
 //!
 //!   cargo build --release --locked -p gitfar -p gitfard
-//!   cargo test --release --locked -p gitfard --test search_eval -- --ignored --nocapture --test-threads=1
+//!   cargo test --release --locked -p gitfard --features search-eval --test search_eval -- --ignored --nocapture --test-threads=1
 //!
 //! Raw, desensitized measurements are written to a temporary output directory; the committed
 //! report is `research/tantivy-search-evaluation.md`.
@@ -1677,7 +1677,7 @@ async fn two_repo_verification() {
     let out_dir = eval::write_eval_output("two_repo_start", &json!({"status": "running"}));
     println!(
         "env harness=two_repo scenario=small_two_repo seed={SYNTH_SEED} \
-         command=\"cargo test --release --locked -p gitfard --test search_eval -- --ignored --nocapture --test-threads=1\""
+         command=\"cargo test --release --locked -p gitfard --features search-eval --test search_eval -- --ignored --nocapture --test-threads=1\""
     );
     println!("env {}", eval::hardware_summary());
     println!("env out_dir={}", out_dir.display());
@@ -3554,7 +3554,7 @@ async fn synthetic_thousand_repo_evaluation() {
     let out_dir = eval::write_eval_output("thousand_start", &json!({"status": "running"}));
     println!(
         "env harness=thousand scenario=synthetic_thousand seed={SYNTH_SEED} \
-         synthetic_repos={SYNTH_REPO_COUNT} extra_distractor=1 command=\"cargo test --release --locked -p gitfard --test search_eval -- --ignored --nocapture --test-threads=1\""
+         synthetic_repos={SYNTH_REPO_COUNT} extra_distractor=1 command=\"cargo test --release --locked -p gitfard --features search-eval --test search_eval -- --ignored --nocapture --test-threads=1\""
     );
     println!("env {}", eval::hardware_summary());
     println!("env out_dir={}", out_dir.display());

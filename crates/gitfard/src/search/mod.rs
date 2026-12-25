@@ -107,6 +107,7 @@ pub struct SearchStatus {
 
 /// One candidate segment identity used by the offline evaluation observation path. No scores or
 /// authorization state are exposed; this is not part of the HTTP or MCP contract.
+#[cfg(feature = "search-eval")]
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ObservedCandidate {
     pub repo: String,
@@ -119,6 +120,7 @@ pub struct ObservedCandidate {
 
 /// Result of one offline evaluation query: the ordinary client response plus the pre-rerank
 /// candidate list observed under the same authorization, filters and budgets.
+#[cfg(feature = "search-eval")]
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SearchObservation {
     pub response: SearchResponse,
@@ -128,6 +130,7 @@ pub struct SearchObservation {
 
 /// Offline evaluation view of the active index and configured coverage. Aggregates only; never
 /// served on HTTP or MCP.
+#[cfg(feature = "search-eval")]
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct IndexEvaluationSummary {
     pub state: String,
@@ -405,6 +408,7 @@ impl Search {
     }
 }
 
+#[cfg(feature = "search-eval")]
 impl Search {
     /// Offline evaluation summary of the active snapshot and configured repository readiness.
     pub fn eval_summary(&self, cache: &Arc<RepoCache>) -> Result<IndexEvaluationSummary, String> {
@@ -1426,7 +1430,15 @@ pub async fn run(
 ) -> Result<SearchResponse, gitfar_proto::ErrorBody> {
     let start = Instant::now();
     let requested_mode = req.mode().name();
-    let res = run_inner(config, cache, token, req, false).await;
+    let res = run_inner(
+        config,
+        cache,
+        token,
+        req,
+        #[cfg(feature = "search-eval")]
+        false,
+    )
+    .await;
     let elapsed = start.elapsed();
     let code = match &res {
         Ok(_) => "ok".to_owned(),
@@ -1506,6 +1518,7 @@ pub async fn run(
 /// budgeted query path as [`run`], returning the client response together with pre-rerank
 /// candidate identities for offline Recall@80. No HTTP or MCP contract changes and no new
 /// bypass: authorization, scope and candidate/output budgets are unchanged.
+#[cfg(feature = "search-eval")]
 pub async fn observe(
     config: &ConfigHandle,
     cache: &Arc<RepoCache>,
@@ -1535,7 +1548,19 @@ pub async fn observe(
 struct RunOutcome {
     response: SearchResponse,
     literal_verified: usize,
+    #[cfg(feature = "search-eval")]
     pre_rerank: Vec<index::HitDoc>,
+}
+
+impl RunOutcome {
+    fn plain(response: SearchResponse, literal_verified: usize) -> RunOutcome {
+        RunOutcome {
+            response,
+            literal_verified,
+            #[cfg(feature = "search-eval")]
+            pre_rerank: Vec::new(),
+        }
+    }
 }
 
 fn coverage_name(c: SearchCoverage) -> &'static str {
@@ -1768,7 +1793,7 @@ async fn run_inner(
     cache: &Arc<RepoCache>,
     token: &TokenCtx,
     req: SearchRequest,
-    observe: bool,
+    #[cfg(feature = "search-eval")] observe: bool,
 ) -> Result<RunOutcome, gitfar_proto::ErrorBody> {
     let cfg = config.current();
     if !cfg.search.is_enabled() {
@@ -1795,11 +1820,10 @@ async fn run_inner(
             .snapshot()
             .is_some_and(|s| s.has_trigrams());
         check_literal_capability(&prepared, has_tri, cfg.search.trigrams)?;
-        return Ok(RunOutcome {
-            response: empty_response(route, SearchCoverage::Ready),
-            literal_verified: 0,
-            pre_rerank: Vec::new(),
-        });
+        return Ok(RunOutcome::plain(
+            empty_response(route, SearchCoverage::Ready),
+            0,
+        ));
     }
 
     let explicit = req.repos.is_some();
@@ -1823,11 +1847,10 @@ async fn run_inner(
             .snapshot()
             .is_some_and(|s| s.has_trigrams());
         check_literal_capability(&prepared, has_tri, cfg.search.trigrams)?;
-        return Ok(RunOutcome {
-            response: empty_response(route, SearchCoverage::NotReady),
-            literal_verified: 0,
-            pre_rerank: Vec::new(),
-        });
+        return Ok(RunOutcome::plain(
+            empty_response(route, SearchCoverage::NotReady),
+            0,
+        ));
     }
 
     let search = cache.search_index().clone();
@@ -1836,11 +1859,10 @@ async fn run_inner(
         Some(snap) => snap,
         None => {
             check_literal_capability(&prepared, false, configured_trigrams)?;
-            return Ok(RunOutcome {
-                response: empty_response(route, SearchCoverage::NotReady),
-                literal_verified: 0,
-                pre_rerank: Vec::new(),
-            });
+            return Ok(RunOutcome::plain(
+                empty_response(route, SearchCoverage::NotReady),
+                0,
+            ));
         }
     };
     check_literal_capability(&prepared, snap.has_trigrams(), configured_trigrams)?;
@@ -1873,13 +1895,12 @@ async fn run_inner(
         }
     }
     if items.is_empty() {
-        return Ok(RunOutcome {
-            response: empty_response(route, SearchCoverage::NotReady),
-            literal_verified: 0,
-            pre_rerank: Vec::new(),
-        });
+        return Ok(RunOutcome::plain(
+            empty_response(route, SearchCoverage::NotReady),
+            0,
+        ));
     }
-    let (response, literal_verified, pre_rerank) = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         search_snapshot(
             &snap,
             &states,
@@ -1887,16 +1908,13 @@ async fn run_inner(
             &items,
             &prepared,
             configured_trigrams,
+            #[cfg(feature = "search-eval")]
             observe,
         )
     })
     .await
     .map_err(internal)??;
-    Ok(RunOutcome {
-        response,
-        literal_verified,
-        pre_rerank,
-    })
+    Ok(outcome)
 }
 
 fn check_literal_capability(
@@ -1922,8 +1940,8 @@ fn search_snapshot(
     items: &[RepoItem],
     prepared: &Prepared,
     configured_trigrams: bool,
-    observe: bool,
-) -> Result<(SearchResponse, usize, Vec<index::HitDoc>), gitfar_proto::ErrorBody> {
+    #[cfg(feature = "search-eval")] observe: bool,
+) -> Result<RunOutcome, gitfar_proto::ErrorBody> {
     check_literal_capability(prepared, snap.has_trigrams(), configured_trigrams)?;
     let serving_rules = text::rules(snap.has_trigrams());
     let mut usable: BTreeMap<String, String> = BTreeMap::new();
@@ -1953,6 +1971,7 @@ fn search_snapshot(
     let mut hits = Vec::new();
     let mut warnings = Vec::new();
     let mut docs = Vec::new();
+    #[cfg(feature = "search-eval")]
     let mut pre_rerank = Vec::new();
     let mut glossary_only = false;
     let mut literal_truncated = false;
@@ -1967,11 +1986,13 @@ fn search_snapshot(
                 path_prefix: prepared.path_prefix.clone(),
                 prefer_tests: prepared.prefer_tests,
             };
-            if observe {
-                snap.search_observed(&q)
-            } else {
-                snap.search(&q)
+            #[cfg(feature = "search-eval")]
+            {
+                if observe {
+                    return snap.search_observed(&q);
+                }
             }
+            snap.search(&q)
         };
         match prepared.requested {
             SearchMode::Auto => {
@@ -1979,7 +2000,10 @@ fn search_snapshot(
                     let r = run_query(prepared.words_matcher.clone()).map_err(internal)?;
                     route = SearchMode::Words;
                     glossary_only = r.glossary_only;
-                    pre_rerank = r.pre_rerank;
+                    #[cfg(feature = "search-eval")]
+                    {
+                        pre_rerank = r.pre_rerank;
+                    }
                     docs = r.docs;
                 } else {
                     let primary_matcher = if prepared.auto_primary == SearchMode::Definition {
@@ -1993,11 +2017,17 @@ fn search_snapshot(
                         warnings.push(SearchWarning::AutoFallback);
                         route = SearchMode::Words;
                         glossary_only = second.glossary_only;
-                        pre_rerank = second.pre_rerank;
+                        #[cfg(feature = "search-eval")]
+                        {
+                            pre_rerank = second.pre_rerank;
+                        }
                         docs = second.docs;
                     } else {
                         route = prepared.auto_primary;
-                        pre_rerank = first.pre_rerank;
+                        #[cfg(feature = "search-eval")]
+                        {
+                            pre_rerank = first.pre_rerank;
+                        }
                         docs = first.docs;
                     }
                 }
@@ -2005,20 +2035,29 @@ fn search_snapshot(
             SearchMode::Token => {
                 let r = run_query(prepared.token_matcher.clone()).map_err(internal)?;
                 route = SearchMode::Token;
-                pre_rerank = r.pre_rerank;
+                #[cfg(feature = "search-eval")]
+                {
+                    pre_rerank = r.pre_rerank;
+                }
                 docs = r.docs;
             }
             SearchMode::Definition => {
                 let r = run_query(prepared.definition_matcher.clone()).map_err(internal)?;
                 route = SearchMode::Definition;
-                pre_rerank = r.pre_rerank;
+                #[cfg(feature = "search-eval")]
+                {
+                    pre_rerank = r.pre_rerank;
+                }
                 docs = r.docs;
             }
             SearchMode::Words => {
                 let r = run_query(prepared.words_matcher.clone()).map_err(internal)?;
                 route = SearchMode::Words;
                 glossary_only = r.glossary_only;
-                pre_rerank = r.pre_rerank;
+                #[cfg(feature = "search-eval")]
+                {
+                    pre_rerank = r.pre_rerank;
+                }
                 docs = r.docs;
             }
             SearchMode::Literal => {
@@ -2028,7 +2067,10 @@ fn search_snapshot(
                     .ok_or_else(|| internal("literal query missing"))?;
                 let r = run_query(QueryMatcher::Literal(q)).map_err(internal)?;
                 route = SearchMode::Literal;
-                pre_rerank = r.pre_rerank;
+                #[cfg(feature = "search-eval")]
+                {
+                    pre_rerank = r.pre_rerank;
+                }
                 docs = r.docs;
                 literal_truncated = r.literal_truncated;
                 literal_verified = r.literal_verified;
@@ -2084,8 +2126,8 @@ fn search_snapshot(
             snippet: doc.snippet,
         });
     }
-    Ok((
-        SearchResponse {
+    Ok(RunOutcome {
+        response: SearchResponse {
             hits,
             diagnostics: SearchDiagnostics {
                 route,
@@ -2094,8 +2136,9 @@ fn search_snapshot(
             },
         },
         literal_verified,
+        #[cfg(feature = "search-eval")]
         pre_rerank,
-    ))
+    })
 }
 
 fn empty_response(route: SearchMode, coverage: SearchCoverage) -> SearchResponse {
