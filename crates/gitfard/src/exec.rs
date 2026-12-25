@@ -182,7 +182,7 @@ async fn execute(
 }
 
 /// The wire name of a serialized enum value.
-fn enum_name<T: serde::Serialize>(v: &T) -> Option<String> {
+pub(crate) fn enum_name<T: serde::Serialize>(v: &T) -> Option<String> {
     serde_json::to_value(v)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))

@@ -244,11 +244,7 @@ pub fn recover(cache_dir: &Path) {
         let _ = replace_symlink(cache_dir, &current);
     }
 
-    let previous = names
-        .iter()
-        .rev()
-        .find(|name| name.as_str() != current)
-        .cloned();
+    let previous = highest_other_generation(&names, &current);
     cleanup_builds(
         cache_dir,
         &[current.as_str(), previous.as_deref().unwrap_or("")],
@@ -291,14 +287,21 @@ pub fn current_generation(cache_dir: &Path) -> Option<String> {
     linked_complete_generation(cache_dir).or_else(|| complete_generations(cache_dir).pop())
 }
 
+/// Highest numbered complete generation other than `current`.
+fn highest_other_generation(names: &[String], current: &str) -> Option<String> {
+    names
+        .iter()
+        .rev()
+        .find(|name| name.as_str() != current)
+        .cloned()
+}
+
 /// Retained rollback generation name: the highest numbered complete generation other than the
 /// active one, when one exists.
 pub fn current_previous(cache_dir: &Path) -> Option<String> {
     let current = current_generation(cache_dir)?;
-    complete_generations(cache_dir)
-        .into_iter()
-        .rev()
-        .find(|name| name != &current)
+    let names = complete_generations(cache_dir);
+    highest_other_generation(&names, &current)
 }
 
 /// Whether a complete retained rollback directory is available.

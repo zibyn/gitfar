@@ -41,11 +41,18 @@ pub enum Resume {
     Blame { params: BlameParams, next_line: u32 },
 }
 
+impl ReadParams {
+    /// 1-based starting line, defaulting to line 1.
+    pub fn start_line_or_default(&self) -> u32 {
+        self.start_line.unwrap_or(1)
+    }
+}
+
 impl Resume {
     /// Fresh `read` starting at `start_line` (or line 1).
     pub fn read(params: ReadParams) -> Self {
         Self::Read {
-            next_line: params.start_line.unwrap_or(1),
+            next_line: params.start_line_or_default(),
             params,
         }
     }

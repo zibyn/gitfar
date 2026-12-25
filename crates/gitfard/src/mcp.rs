@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use crate::cache::RepoCache;
 use crate::config::ConfigHandle;
+use crate::exec::enum_name;
 use crate::http::TokenCtx;
 
 #[derive(Clone)]
@@ -105,13 +106,6 @@ fn tool_result(res: Result<PrimitiveResponse, ErrorBody>) -> CallToolResult {
     out
 }
 
-fn enum_name<T: serde::Serialize>(v: &T) -> String {
-    serde_json::to_value(v)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
 /// Plain-text content for `search_code`: every hit's read coordinates and source, then diagnostics.
 /// Deliberately no single-repo `[resolved_commit=…]` footer: hits span repositories and commits.
 fn search_text(resp: &SearchResponse) -> String {
@@ -132,11 +126,11 @@ fn search_text(resp: &SearchResponse) -> String {
         resp.diagnostics
             .warnings
             .iter()
-            .map(enum_name)
+            .map(|w| enum_name(w).unwrap_or_default())
             .collect::<Vec<_>>()
             .join(",")
     };
-    let coverage = enum_name(&resp.diagnostics.coverage);
+    let coverage = enum_name(&resp.diagnostics.coverage).unwrap_or_default();
     out.push_str(&format!(
         "[route={} coverage={coverage} warnings={warnings}]\n",
         resp.diagnostics.route.name()
