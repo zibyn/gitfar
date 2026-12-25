@@ -52,7 +52,7 @@ struct Fx {
     tmp: TempDir,
     work: PathBuf,
     config: Arc<ConfigHandle>,
-    cache: Arc<RepoCache>,
+    cache: Option<Arc<RepoCache>>,
     /// A commit only reachable from `side`, used to move `trunk` between cursor pages.
     side: String,
 }
@@ -131,9 +131,72 @@ impl Fx {
             tmp,
             work,
             config,
-            cache,
+            cache: Some(cache),
             side,
         }
+    }
+
+    /// Drops the running cache and opens a new one over the same persisted cache dir,
+    /// retrying briefly while transient tasks from the old cache release its lock.
+    async fn restart(&mut self, git: &Path) {
+        self.cache = None;
+        let base = format!("file://{}/up/", self.tmp.path().display());
+        for _ in 0..500 {
+            match RepoCache::open(self.config.clone()) {
+                Ok(cache) => {
+                    self.cache = Some(Arc::new(cache.with_upstream(&base, git)));
+                    return;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+        panic!("cache dir stayed locked after dropping the old cache");
+    }
+
+    /// Rewrites the top-level config and SIGHUP-reloads it, keeping server/cache settings.
+    fn reload_config(&self, top: &str) {
+        let cache_dir = self.tmp.path().join("cache").display().to_string();
+        std::fs::write(
+            self.tmp.path().join("gitfard.toml"),
+            format!(
+                "{top}\n[server]\nlisten = \"127.0.0.1:0\"\ncache_dir = \"{cache_dir}\"\n\
+                 [cache]\ndisk_budget = \"1GB\"\ndisk_min_free = \"0B\"\n"
+            ),
+        )
+        .unwrap();
+        self.config.reload().unwrap();
+    }
+
+    /// A `git` wrapper that logs fetches; while `<tmp>/fail` holds a mode it fails them.
+    fn failing_fetch_git(&self) -> PathBuf {
+        let path = self.tmp.path().join("failing-fetch-git");
+        let dir = self.tmp.path().display();
+        std::fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+case " $* " in *" fetch "*)
+  echo x >> '{dir}/fetches.log'
+  if [ -e '{dir}/fail' ]; then
+    read mode < '{dir}/fail'
+    case "$mode" in
+      auth) echo "fatal: Authentication failed for 'https://example.com/'" >&2; exit 128;;
+      network) echo "fatal: unable to access 'https://example.com/': Could not resolve host: example.com" >&2; exit 128;;
+    esac
+  fi;;
+esac
+exec git "$@"
+"#
+            ),
+        )
+        .unwrap();
+        Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        path
+    }
+
+    fn fetches(&self) -> usize {
+        std::fs::read_to_string(self.tmp.path().join("fetches.log"))
+            .map_or(0, |s| s.lines().count())
     }
 
     async fn call_as(&self, token: &str, prim: &str, body: Value) -> (StatusCode, Value) {
@@ -142,7 +205,8 @@ impl Fx {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
-        let resp = gitfard::http::router(self.config.clone(), self.cache.clone())
+        let cache = self.cache.as_ref().unwrap().clone();
+        let resp = gitfard::http::router(self.config.clone(), cache)
             .oneshot(req)
             .await
             .unwrap();
@@ -232,6 +296,103 @@ async fn read_matches_cat_n() {
             git(&fx.work, &["rev-parse", "trunk"]).trim()
         );
     }
+}
+
+#[tokio::test]
+async fn read_rechecks_access_after_restart() {
+    let mut fx = Fx::new();
+    let (status, r) = fx.call("read", read("tail.txt")).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    let old = r["text"].clone();
+    assert!(old.as_str().is_some_and(|s| !s.is_empty()));
+
+    let git = fx.failing_fetch_git();
+    let mut fetches = 0;
+    for mode in ["network", "auth"] {
+        std::fs::write(fx.tmp.path().join("fail"), mode).unwrap();
+        // A persisted clone alone does not prove readability after a restart.
+        fx.restart(&git).await;
+        let (status, r) = fx.call("read", read("tail.txt")).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{mode}: {r}");
+        assert_eq!(r["error"]["code"], "upstream_unavailable", "{mode}: {r}");
+        assert!(r.get("text").is_none(), "{mode}: returned old body: {r}");
+        assert!(fx.fetches() > fetches, "{mode}: no verification fetch");
+        fetches = fx.fetches();
+    }
+
+    // A successful verification fetch restores reads of the persisted commit.
+    std::fs::remove_file(fx.tmp.path().join("fail")).unwrap();
+    fx.restart(&git).await;
+    let (status, r) = fx.call("read", read("tail.txt")).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["text"], old);
+    assert!(
+        fx.fetches() > fetches,
+        "no verification fetch before serving"
+    );
+    // Once verified, later reads within the TTL do not go back to the upstream.
+    fetches = fx.fetches();
+    let (status, r) = fx.call("read", read("tail.txt")).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(fx.fetches(), fetches, "verified read refetched");
+}
+
+#[tokio::test]
+async fn reloaded_denylist_hides_cached_repos_indistinguishably() {
+    let fx = Fx::new();
+    let (status, _) = fx.call("read", read("tail.txt")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(fx.cached().exists());
+
+    fx.reload_config(&format!(
+        "allowlist = [\"example.com/acme\"]\ndenylist = [\"example.com/acme\"]\n\
+         [[client_tokens]]\nid = \"all\"\nhash = \"{GLOBAL}\"\n"
+    ));
+    let cached = fx.call("read", read("tail.txt")).await;
+    let never = fx.call("read", read("never.txt")).await;
+    assert_eq!(cached.0, StatusCode::NOT_FOUND, "{cached:?}");
+    assert_eq!(cached.1["error"]["code"], "not_found");
+    assert_eq!(
+        cached, never,
+        "denial must not reveal whether a repo is cached"
+    );
+    assert!(
+        fx.cached().exists(),
+        "denied repo stays on disk until maintenance"
+    );
+}
+
+#[tokio::test]
+async fn reloaded_token_scope_and_revocation_apply_to_cached_reads() {
+    let fx = Fx::new();
+    let scoped = |scope: &str| {
+        format!(
+            "allowlist = [\"example.com/acme\"]\n\
+             [[client_tokens]]\nid = \"all\"\nhash = \"{GLOBAL}\"\n\
+             [[client_tokens]]\nid = \"other\"\nhash = \"{SCOPED}\"\n{scope}"
+        )
+    };
+    let (status, _) = fx.call("read", read("tail.txt")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The scoped token cannot read the cached repo...
+    let (status, r) = fx.call_as("gfr_old", "read", read("tail.txt")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{r}");
+    assert_eq!(r["error"]["code"], "not_found");
+
+    // ...until a reload widens its scope.
+    fx.reload_config(&scoped("scope = [\"example.com/acme\"]\n"));
+    let (status, r) = fx.call_as("gfr_old", "read", read("tail.txt")).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+
+    // Revoking the token on reload rejects new requests immediately.
+    fx.reload_config(&format!(
+        "allowlist = [\"example.com/acme\"]\n\
+         [[client_tokens]]\nid = \"all\"\nhash = \"{GLOBAL}\"\n"
+    ));
+    let (status, r) = fx.call_as("gfr_old", "read", read("tail.txt")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{r}");
+    assert_eq!(r["error"]["code"], "unauthenticated");
 }
 
 #[tokio::test]

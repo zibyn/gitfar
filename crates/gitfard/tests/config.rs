@@ -177,4 +177,89 @@ fn shipped_example_config_loads() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/gitfard.toml");
     let c = Config::load(std::path::Path::new(path)).unwrap();
     assert_eq!(c.server.cache_dir, std::path::Path::new("/var/lib/gitfar"));
+    assert!(!c.search.is_enabled(), "search ships disabled");
+}
+
+#[test]
+fn search_is_opt_in_and_repos_are_canonicalized() {
+    let base = "[server]\nlisten = \"0.0.0.0:8080\"\ncache_dir = \"/c\"\n[cache]\ndisk_budget = \"1GiB\"\n";
+    let c = Config::from_toml_str(base).unwrap();
+    assert!(c.search.repos.is_empty());
+    assert!(!c.search.is_enabled());
+
+    let c = Config::from_toml_str(&format!(
+        "{base}[search]\nrepos = [\"https://github.com/acme/repo.git\", \"gitlab.example.com/platform/api\"]\n"
+    ))
+    .unwrap();
+    assert!(c.search.is_enabled());
+    assert_eq!(
+        c.search.repos,
+        ["github.com/acme/repo", "gitlab.example.com/platform/api"]
+    );
+}
+
+#[test]
+fn search_rejects_invalid_repo_urls_and_unknown_keys() {
+    let base = "[server]\nlisten = \"0.0.0.0:8080\"\ncache_dir = \"/c\"\n[cache]\ndisk_budget = \"1GiB\"\n";
+    let e = load_err(&format!(
+        "{base}[search]\nrepos = [\"https://bad host/x\"]\n"
+    ));
+    assert!(e.contains("search.repos"), "{e}");
+    let e = load_err(&format!("{base}[search]\nrepos = []\nbogus = 1\n"));
+    assert!(e.contains("unknown field `bogus`"), "{e}");
+}
+
+#[test]
+fn search_glossary_defaults_empty_and_parses_mapping() {
+    let base = "[server]\nlisten = \"0.0.0.0:8080\"\ncache_dir = \"/c\"\n[cache]\ndisk_budget = \"1GiB\"\n";
+    let c = Config::from_toml_str(base).unwrap();
+    assert!(c.search.glossary.is_empty());
+
+    let c = Config::from_toml_str(&format!(
+        "{base}[search]\nrepos = [\"github.com/acme/repo\"]\n\
+         [search.glossary]\nrefund = [\"退款\", \"chargeback\"]\nretry = [\"重试\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        c.search.glossary.get("refund").unwrap(),
+        &["退款".to_owned(), "chargeback".to_owned()]
+    );
+    assert_eq!(
+        c.search.glossary.get("retry").unwrap(),
+        &["重试".to_owned()]
+    );
+    assert_eq!(c.search.glossary.get("absent"), None);
+}
+
+#[test]
+fn search_glossary_rejects_blank_keys_and_aliases() {
+    let base = "[server]\nlisten = \"0.0.0.0:8080\"\ncache_dir = \"/c\"\n[cache]\ndisk_budget = \"1GiB\"\n";
+    let e = load_err(&format!("{base}[search.glossary]\n\"  \" = [\"alias\"]\n"));
+    assert!(e.contains("search.glossary"), "{e}");
+    let e = load_err(&format!("{base}[search.glossary]\nrefund = [\"  \"]\n"));
+    assert!(e.contains("search.glossary"), "{e}");
+    assert!(e.contains("alias must not be blank"), "{e}");
+}
+
+#[test]
+fn search_repos_reload_without_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gitfard.toml");
+    let cache = dir.path().join("cache").display().to_string();
+    let write = |repos: &str| {
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\nlisten = \"127.0.0.1:0\"\ncache_dir = \"{cache}\"\n\
+                 [cache]\ndisk_budget = \"1GiB\"\n[search]\nrepos = [{repos}]\n"
+            ),
+        )
+        .unwrap();
+    };
+    write("\"github.com/acme/a\"");
+    let h = gitfard::config::ConfigHandle::load(&path).unwrap();
+    assert_eq!(h.current().search.repos, ["github.com/acme/a"]);
+    write("\"github.com/acme/b\"");
+    h.reload().unwrap();
+    assert_eq!(h.current().search.repos, ["github.com/acme/b"]);
 }

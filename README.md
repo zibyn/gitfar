@@ -53,9 +53,28 @@ gitfar list  <repo> [path]          [--glob G] [--max-depth N] [--type T]
 gitfar log   <repo> [path…]         [--max-count N] [--since D] [--author A] [--grep P]
 gitfar show  <repo> <rev> [path…]
 gitfar blame <repo> <path> --start-line N --end-line M
+gitfar search <query> [--mode M] [--repo R]… [--lang L] [--path-prefix P] [--k N] [--prefer implementation|tests]
 ```
 
 `<repo>` accepts any URL form (`https://…`, `git@host:path`, `host/path`). Truncated results print a cursor; continue with `gitfar <primitive> --cursor <next>`. `--json` prints the full response object. See `gitfar <command> --help` and [spec §5](docs/spec/v1.md#5-cligitfar) for exit codes.
+
+### Cross-repository search
+
+When the server configures `[search].repos`, `gitfar search` and the MCP `search_code` tool rank snippets across indexed repositories. Use them to find clues, then read a hit back at its own resolved commit:
+
+```sh
+# Find clues across indexed repositories.
+gitfar search 'E_0042_00_07' --lang rust --path-prefix src --k 8
+
+# Each hit prints repo, path, line range and its full resolved_commit; read it back at that commit.
+gitfar read example.com/acme/alpha src/retry.rs \
+  --rev 0123456789abcdef0123456789abcdef01234567 --start-line 12 --end-line 20
+
+# Cross-repository search is ranked discovery, not exhaustive. For complete or regex results at any rev, use single-repo grep.
+gitfar grep example.com/acme/alpha 'retry' src/ --rev main
+```
+
+In MCP, call `search_code` with `{"query": "E_0042_00_07", "lang": "rust"}`, then call `read` with the hit's `repo`, `rev` = `resolved_commit`, `path`, `start_line` and `end_line`. `gitfar search --json` prints the full response: `hits` plus `diagnostics` (`route`, `coverage`, `warnings`). Check `coverage` before treating zero hits as absent.
 
 ### Claude Code (MCP)
 
@@ -63,6 +82,8 @@ gitfar blame <repo> <path> --start-line N --end-line M
 claude mcp add --transport http gitfar https://gitfar.example.com/mcp \
   --header "Authorization: Bearer gfr_…"
 ```
+
+When `[search].repos` is configured, the endpoint also lists the `search_code` tool.
 
 ## Building from source
 
@@ -82,6 +103,7 @@ cargo test
 ## Documentation
 
 - [Deployment](docs/deploy.md) — image, configuration, TLS, tokens, monitoring
+- [Cross-repository search evaluation](research/tantivy-search-evaluation.md) — repeatable two-repo and synthetic 1,000-repo benchmark, real-sample format and gaps
 - [Design spec (v1)](docs/spec/v1.md)
 - [Architecture decisions](docs/adr/)
 - [Glossary](GLOSSARY.md)

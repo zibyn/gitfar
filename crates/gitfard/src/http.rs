@@ -34,9 +34,30 @@ pub fn router(config: Arc<ConfigHandle>, cache: Arc<RepoCache>) -> Router {
         .route("/v1/show", prim(Primitive::Show))
         .route("/v1/blame", prim(Primitive::Blame))
         .route("/v1/grep", prim(Primitive::Grep))
+        .route("/v2/search_code", search(config.clone(), cache.clone()))
         .nest_service("/mcp", crate::mcp::service(config.clone(), cache.clone()))
         .layer(middleware::from_fn_with_state(config, bearer))
         .route("/healthz", get(|| async { "ok" }))
+}
+
+/// `POST /v2/search_code`: disabled until `[search].repos` is configured; strict request parsing.
+fn search(config: Arc<ConfigHandle>, cache: Arc<RepoCache>) -> MethodRouter {
+    post(move |Extension(t): Extension<TokenCtx>, body: Bytes| {
+        let (config, cache) = (config.clone(), cache.clone());
+        async move {
+            if !config.current().search.is_enabled() {
+                return error(ErrorBody::new(ErrorCode::NotFound, "not found"));
+            }
+            let res = match serde_json::from_slice::<gitfar_proto::SearchRequest>(&body) {
+                Ok(req) => crate::search::run(&config, &cache, &t, req).await,
+                Err(e) => Err(ErrorBody::new(ErrorCode::InvalidArgument, e.to_string())),
+            };
+            match res {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => error(e),
+            }
+        }
+    })
 }
 
 /// `POST /v1/{primitive}`: any body problem, including invalid JSON, is `invalid_argument`.

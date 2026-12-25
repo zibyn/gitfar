@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gitfar_proto::{ErrorCode, WarmingState};
-use gitfard::cache::RepoCache;
+use gitfard::authz::authorize;
+use gitfard::cache::{Readiness, RepoCache};
 use gitfard::config::{ConfigHandle, Credential};
 use tempfile::TempDir;
 
@@ -170,6 +171,152 @@ exec git "$@"
 
     fn touch(&self, name: &str) {
         std::fs::write(self.tmp.path().join(name), "").unwrap();
+    }
+
+    /// A `git` wrapper that logs every clone/fetch with the credential header it ran with.
+    fn auth_git(&self) -> PathBuf {
+        let path = self.tmp.path().join("auth-git");
+        let dir = self.tmp.path().display();
+        std::fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+case " $* " in *" fetch "*|*" clone "*)
+  case " $* " in *" fetch "*) op=fetch;; *) op=clone;; esac
+  printf '%s %s\n' "$op" "$GIT_CONFIG_VALUE_0" >> '{dir}/auth.log';;
+esac
+exec git "$@"
+"#
+            ),
+        )
+        .unwrap();
+        Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        path
+    }
+
+    /// `(op, credential header)` lines logged by [`Fixture::auth_git`].
+    fn auth_ops(&self) -> Vec<(String, String)> {
+        std::fs::read_to_string(self.tmp.path().join("auth.log")).map_or(vec![], |s| {
+            s.lines()
+                .map(|l| {
+                    let (op, header) = l.split_once(' ').unwrap();
+                    (op.to_owned(), header.to_owned())
+                })
+                .collect()
+        })
+    }
+
+    /// A `git` wrapper that blocks `old_token` fetches until `<tmp>/release-old` exists, then
+    /// fetches from the frozen `<tmp>/snapshot/` upstream instead of the real one.
+    fn stale_fetch_git(&self, old_token: &str) -> PathBuf {
+        let path = self.tmp.path().join("stale-fetch-git");
+        let dir = self.tmp.path().display();
+        let old = basic(old_token);
+        std::fs::write(
+            &path,
+            format!(
+                r#"#!/bin/bash
+case " $* " in *" fetch "*)
+  if [ "$GIT_CONFIG_VALUE_0" = "{old}" ]; then
+    touch '{dir}/old-started'
+    while [ ! -e '{dir}/release-old' ]; do sleep 0.05; done
+    args=("$@")
+    for i in "${{!args[@]}}"; do
+      case "${{args[$i]}}" in
+        file://*/up/*) args[$i]="file://{dir}/snapshot/${{args[$i]#file://*/up/}}" ;;
+      esac
+    done
+    exec git "${{args[@]}}"
+  fi;;
+esac
+exec git "$@"
+"#
+            ),
+        )
+        .unwrap();
+        Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        path
+    }
+
+    /// A `git` wrapper that blocks `old_token` fetches until `<tmp>/release-old` exists and
+    /// rejects `new_token` fetches while `<tmp>/reject-new` exists.
+    fn credential_git(&self, old_token: &str, new_token: &str) -> PathBuf {
+        let path = self.tmp.path().join("credential-git");
+        let dir = self.tmp.path().display();
+        let old = basic(old_token);
+        let new = basic(new_token);
+        std::fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+case " $* " in *" fetch "*|*" clone "*)
+  case " $* " in *" fetch "*) op=fetch;; *) op=clone;; esac
+  if [ "$GIT_CONFIG_VALUE_0" = "{old}" ]; then
+    if [ -e '{dir}/reject-old' ]; then
+      echo "fatal: Authentication failed for 'https://example.com/'" >&2
+      exit 128
+    fi
+    if [ -e '{dir}/block-old' ]; then
+      touch '{dir}/old-started'
+      while [ ! -e '{dir}/release-old' ]; do sleep 0.05; done
+    fi
+  elif [ "$GIT_CONFIG_VALUE_0" = "{new}" ] && [ -e '{dir}/reject-new' ]; then
+    echo "fatal: Authentication failed for 'https://example.com/'" >&2
+    exit 128
+  fi;;
+esac
+exec git "$@"
+"#
+            ),
+        )
+        .unwrap();
+        Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        path
+    }
+}
+
+/// The `Authorization: Basic` header git sends for `token`, as `Git::command` builds it.
+fn basic(token: &str) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let input = format!("x-access-token:{token}");
+    let b = input.as_bytes();
+    let mut out = String::new();
+    for chunk in b.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18 & 63) as usize] as char);
+        out.push(T[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    format!("Authorization: Basic {out}")
+}
+
+fn current_cred(cfg: &ConfigHandle, url: &str) -> Credential {
+    authorize(&cfg.current(), None, url)
+        .unwrap()
+        .cloned()
+        .unwrap()
+}
+
+async fn wait_for(path: &Path) {
+    let deadline = Instant::now() + WAIT;
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        tokio::time::sleep(SHORT / 10).await;
     }
 }
 
@@ -378,6 +525,33 @@ async fn expired_branch_ttl_fetches_once_for_concurrent_requests() {
 }
 
 #[tokio::test]
+async fn restart_verifies_once_for_concurrent_requests_then_serves_within_ttl() {
+    let fx = Fixture::new();
+    let url = fx.upstream("x");
+    let git = fx.fetch_git();
+    let cache_cfg = "branch_ttl = \"3600s\"\nfetch_timeout = \"20s\"";
+    let path = write_config_with(&fx, "", cache_cfg, "");
+    let (cache, _cfg) = open_config(&fx, &git, path);
+    cache.ensure(&url, None, WAIT).await.unwrap();
+    assert_eq!(fx.fetches(), 0);
+    drop(cache);
+
+    let (cache, _cfg) = reopen_config(&fx, &git, write_config_with(&fx, "", cache_cfg, "")).await;
+    let tasks: Vec<_> = (0..5)
+        .map(|_| {
+            let (cache, url) = (cache.clone(), url.clone());
+            tokio::spawn(async move { cache.ensure(&url, None, WAIT).await })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    assert_eq!(fx.fetches(), 1, "restart verification must be shared");
+    cache.ensure(&url, None, WAIT).await.unwrap();
+    assert_eq!(fx.fetches(), 1, "verified repo refetched within TTL");
+}
+
+#[tokio::test]
 async fn fetch_makes_head_follow_a_renamed_upstream_default_branch() {
     let fx = Fixture::new();
     let url = fx.upstream("x");
@@ -448,6 +622,355 @@ async fn revoked_credential_makes_the_repo_unavailable_until_a_fetch_succeeds() 
 
     std::fs::remove_file(fx.tmp.path().join("revoked")).unwrap();
     cache.ensure(&url, None, WAIT).await.unwrap();
+}
+
+#[tokio::test]
+async fn credential_change_rejects_late_success() {
+    let fx = Fixture::new();
+    let url = fx.upstream("x");
+    let git = fx.credential_git("old-secret", "new-secret");
+    let old_top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"old-secret\"";
+    let new_top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"new-secret\"";
+    let ttl = "branch_ttl = \"0s\"\nfetch_timeout = \"20s\"";
+    let path = write_config_with(&fx, old_top, ttl, "");
+    let (cache, cfg) = open_config(&fx, &git, path);
+    let old = current_cred(&cfg, &url);
+    cache.ensure(&url, Some(&old), WAIT).await.unwrap();
+
+    // The old credential's next fetch blocks; the new credential's fetches are rejected.
+    fx.touch("block-old");
+    fx.touch("reject-new");
+    let old_task = {
+        let (cache, url, old) = (cache.clone(), url.clone(), old.clone());
+        tokio::spawn(async move { cache.ensure(&url, Some(&old), WAIT).await })
+    };
+    wait_for(&fx.tmp.path().join("old-started")).await;
+
+    // Rotate the credential while the old fetch is still running.
+    write_config_with(&fx, new_top, ttl, "");
+    cfg.reload().unwrap();
+    let new = current_cred(&cfg, &url);
+    let new_task = {
+        let (cache, url, new) = (cache.clone(), url.clone(), new.clone());
+        tokio::spawn(async move { cache.ensure(&url, Some(&new), WAIT).await })
+    };
+    tokio::time::sleep(SHORT).await;
+    fx.touch("release-old");
+    assert!(old_task.await.unwrap().is_ok());
+
+    let err = new_task.await.unwrap().unwrap_err();
+    assert_eq!(err.error.code, ErrorCode::UpstreamUnavailable);
+    // The old fetch's late success under the old credential does not authorize the new one.
+    let err = cache.ensure(&url, Some(&new), WAIT).await.unwrap_err();
+    assert_eq!(err.error.code, ErrorCode::UpstreamUnavailable);
+}
+
+#[tokio::test]
+async fn late_clone_success_does_not_authorize_new_credential() {
+    let fx = Fixture::new();
+    let url = fx.upstream("x");
+    let git = fx.credential_git("old-secret", "new-secret");
+    let old_top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"old-secret\"";
+    let new_top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"new-secret\"";
+    let ttl = "branch_ttl = \"60s\"\nfetch_timeout = \"20s\"";
+    let path = write_config_with(&fx, old_top, ttl, "");
+    let (cache, cfg) = open_config(&fx, &git, path);
+    fx.touch("block-old");
+    fx.touch("reject-new");
+    let old = current_cred(&cfg, &url);
+    let old_task = {
+        let (cache, url, old) = (cache.clone(), url.clone(), old.clone());
+        tokio::spawn(async move { cache.ensure(&url, Some(&old), WAIT).await })
+    };
+    wait_for(&fx.tmp.path().join("old-started")).await;
+
+    write_config_with(&fx, new_top, ttl, "");
+    cfg.reload().unwrap();
+    let new = current_cred(&cfg, &url);
+    let new_task = {
+        let (cache, url, new) = (cache.clone(), url.clone(), new.clone());
+        tokio::spawn(async move { cache.ensure(&url, Some(&new), WAIT).await })
+    };
+    tokio::time::sleep(SHORT * 2).await;
+    fx.touch("release-old");
+    assert!(old_task.await.unwrap().is_ok());
+
+    let err = new_task.await.unwrap().unwrap_err();
+    assert_eq!(err.error.code, ErrorCode::UpstreamUnavailable);
+}
+
+#[tokio::test]
+async fn credential_changes_require_verification_under_new_access() {
+    let fx = Fixture::new();
+    let url = fx.upstream("x");
+    let git = fx.auth_git();
+    let ttl = "branch_ttl = \"60s\"\nfetch_timeout = \"20s\"";
+    let allow = "allowlist = [\"example.com/acme\"]";
+    let path = write_config_with(
+        &fx,
+        &format!("{allow}\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"old-token\""),
+        ttl,
+        "",
+    );
+    let (cache, cfg) = open_config(&fx, &git, path);
+    let old = current_cred(&cfg, &url);
+    cache.ensure(&url, Some(&old), WAIT).await.unwrap();
+    assert_eq!(fx.auth_ops(), [("clone".into(), basic("old-token"))]);
+
+    // A longer matching prefix with the same token changes the access method.
+    write_config_with(
+        &fx,
+        &format!(
+            "{allow}\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"old-token\"\n\
+             [[credentials]]\nprefix = \"example.com/acme/x\"\ntoken = \"old-token\""
+        ),
+        ttl,
+        "",
+    );
+    cfg.reload().unwrap();
+    let narrow = current_cred(&cfg, &url);
+    cache.ensure(&url, Some(&narrow), WAIT).await.unwrap();
+    assert_eq!(
+        fx.auth_ops().last().unwrap(),
+        &("fetch".into(), basic("old-token")),
+        "prefix change must re-verify"
+    );
+
+    // Rotating the credential's token re-verifies with the new token.
+    write_config_with(
+        &fx,
+        &format!(
+            "{allow}\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"old-token\"\n\
+             [[credentials]]\nprefix = \"example.com/acme/x\"\ntoken = \"new-token\""
+        ),
+        ttl,
+        "",
+    );
+    cfg.reload().unwrap();
+    let rotated = current_cred(&cfg, &url);
+    cache.ensure(&url, Some(&rotated), WAIT).await.unwrap();
+    assert_eq!(
+        fx.auth_ops().last().unwrap(),
+        &("fetch".into(), basic("new-token")),
+        "rotation must re-verify"
+    );
+
+    // Removing the credential switches to anonymous access, which must verify too.
+    write_config_with(&fx, allow, ttl, "");
+    cfg.reload().unwrap();
+    assert!(authorize(&cfg.current(), None, &url).unwrap().is_none());
+    cache.ensure(&url, None, WAIT).await.unwrap();
+    assert_eq!(
+        fx.auth_ops().last().unwrap(),
+        &("fetch".into(), String::new()),
+        "removal to anonymous must re-verify"
+    );
+
+    // Unrelated credential config changes don't invalidate the current access method.
+    let ops = fx.auth_ops().len();
+    write_config_with(
+        &fx,
+        &format!("{allow}\n[[credentials]]\nprefix = \"example.com/other\"\ntoken = \"unrelated\""),
+        ttl,
+        "",
+    );
+    cfg.reload().unwrap();
+    cache.ensure(&url, None, WAIT).await.unwrap();
+    assert_eq!(fx.auth_ops().len(), ops, "unrelated reload refetched");
+}
+
+#[tokio::test]
+async fn eviction_and_reclone_do_not_inherit_old_success() {
+    let fx = Fixture::new();
+    let url = fx.upstream("x");
+    let git = fx.credential_git("old-secret", "new-secret");
+    let old_top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"old-secret\"";
+    let new_top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"new-secret\"";
+    let ttl = "branch_ttl = \"60s\"\nfetch_timeout = \"20s\"";
+    let path = write_config_with(&fx, old_top, ttl, "");
+    let (cache, cfg) = open_config(&fx, &git, path);
+    let old = current_cred(&cfg, &url);
+    cache.ensure(&url, Some(&old), WAIT).await.unwrap();
+
+    // Evict the cached repo.
+    write_config_with(
+        &fx,
+        old_top,
+        "branch_ttl = \"60s\"\nfetch_timeout = \"20s\"\ndisk_budget = \"0B\"",
+        "",
+    );
+    cfg.reload().unwrap();
+    cache.tick(OUTSIDE_WINDOW).await;
+    assert!(!cache.path(&url).exists(), "repo was not evicted");
+
+    // Re-clone under the new credential.
+    write_config_with(&fx, new_top, ttl, "");
+    cfg.reload().unwrap();
+    let new = current_cred(&cfg, &url);
+    cache.ensure(&url, Some(&new), WAIT).await.unwrap();
+
+    // Switching back to the old credential must verify again, not inherit its old success.
+    write_config_with(&fx, old_top, ttl, "");
+    cfg.reload().unwrap();
+    fx.touch("reject-old");
+    let err = cache.ensure(&url, Some(&old), WAIT).await.unwrap_err();
+    assert_eq!(err.error.code, ErrorCode::UpstreamUnavailable);
+}
+
+#[tokio::test]
+async fn switching_back_to_an_earlier_access_method_requires_verification() {
+    let fx = Fixture::new();
+    let url = fx.upstream("x");
+    let git = fx.credential_git("old-secret", "new-secret");
+    let old_top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"old-secret\"";
+    let new_top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"new-secret\"";
+    let ttl = "branch_ttl = \"3600s\"\nfetch_timeout = \"20s\"";
+    let path = write_config_with(&fx, old_top, ttl, "");
+    let (cache, cfg) = open_config(&fx, &git, path);
+    let old = current_cred(&cfg, &url);
+    cache.ensure(&url, Some(&old), WAIT).await.unwrap();
+
+    // Rotate to the new credential and verify under it.
+    write_config_with(&fx, new_top, ttl, "");
+    cfg.reload().unwrap();
+    let new = current_cred(&cfg, &url);
+    cache.ensure(&url, Some(&new), WAIT).await.unwrap();
+
+    // Switching back to the old credential must verify again, even though its TTL has not
+    // expired and it succeeded earlier.
+    fx.touch("reject-old");
+    write_config_with(&fx, old_top, ttl, "");
+    cfg.reload().unwrap();
+    assert_eq!(cache.readiness(&url, Some(&old)), Readiness::Pending);
+    let err = cache.ensure(&url, Some(&old), WAIT).await.unwrap_err();
+    assert_eq!(err.error.code, ErrorCode::UpstreamUnavailable);
+    assert_eq!(cache.readiness(&url, Some(&old)), Readiness::Invalid);
+}
+
+#[tokio::test]
+async fn fetch_under_superseded_access_cannot_roll_back_newer_refs() {
+    let fx = Fixture::new();
+    let url = fx.upstream("x");
+    let git_bin = fx.stale_fetch_git("old-secret");
+    let old_top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"old-secret\"";
+    let new_top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"new-secret\"";
+    let ttl = "branch_ttl = \"0s\"\nfetch_timeout = \"20s\"";
+    let long = "branch_ttl = \"3600s\"\nfetch_timeout = \"20s\"";
+    let path = write_config_with(&fx, old_top, long, "");
+    let (cache, cfg) = open_config(&fx, &git_bin, path);
+    let old = current_cred(&cfg, &url);
+    let repo = cache.ensure(&url, Some(&old), WAIT).await.unwrap();
+    let first = trunk(&repo);
+
+    // Freeze the upstream at `first`, then advance the real upstream to `second`.
+    let src = fx.tmp.path().join("up/example.com/acme/x.git");
+    let dst = fx.tmp.path().join("snapshot/example.com/acme/x.git");
+    std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    git(
+        fx.tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+        ],
+    );
+    let second = fx.commit("x");
+    assert_ne!(first, second);
+
+    // The old credential's fetch stalls before reading the snapshot (`first`).
+    write_config_with(&fx, old_top, ttl, "");
+    cfg.reload().unwrap();
+    let old_task = {
+        let (cache, url, old) = (cache.clone(), url.clone(), old.clone());
+        tokio::spawn(async move { cache.ensure(&url, Some(&old), WAIT).await })
+    };
+    wait_for(&fx.tmp.path().join("old-started")).await;
+
+    // Rotate credentials; the new fetch updates the branch to `second`.
+    write_config_with(&fx, new_top, ttl, "");
+    cfg.reload().unwrap();
+    let new = current_cred(&cfg, &url);
+    cache.ensure(&url, Some(&new), WAIT).await.unwrap();
+    assert_eq!(trunk(&repo), second);
+
+    // The stale old fetch now finishes against `first` and must not roll the branch back.
+    fx.touch("release-old");
+    let _ = old_task.await.unwrap();
+    assert_eq!(trunk(&repo), second);
+}
+
+#[tokio::test]
+async fn auth_failure_blocks_reads_until_same_access_refreshes() {
+    let fx = Fixture::new();
+    let url = fx.upstream("x");
+    let git = fx.fetch_git();
+    let top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"old-secret\"";
+    let long = "branch_ttl = \"3600s\"\nfetch_timeout = \"20s\"";
+    let short = "branch_ttl = \"0s\"\nfetch_timeout = \"20s\"";
+    let path = write_config_with(&fx, top, long, "");
+    let (cache, cfg) = open_config(&fx, &git, path);
+    let cred = current_cred(&cfg, &url);
+    cache.ensure(&url, Some(&cred), WAIT).await.unwrap();
+    // A successfully warmed repo reads within the TTL without fetching.
+    cache.ensure(&url, Some(&cred), WAIT).await.unwrap();
+    assert_eq!(fx.fetches(), 0);
+
+    write_config_with(&fx, top, short, "");
+    cfg.reload().unwrap();
+    fx.touch("revoked");
+    let err = cache.ensure(&url, Some(&cred), WAIT).await.unwrap_err();
+    assert_eq!(err.error.code, ErrorCode::UpstreamUnavailable);
+    assert_eq!(fx.fetches(), 1);
+
+    // Even with a long TTL, the invalid access method retries and recovers on success.
+    write_config_with(&fx, top, long, "");
+    cfg.reload().unwrap();
+    std::fs::remove_file(fx.tmp.path().join("revoked")).unwrap();
+    cache.ensure(&url, Some(&cred), WAIT).await.unwrap();
+    assert_eq!(fx.fetches(), 2);
+    cache.ensure(&url, Some(&cred), WAIT).await.unwrap();
+    assert_eq!(fx.fetches(), 2);
+}
+
+#[tokio::test]
+async fn readiness_is_local_and_distinguishes_pending_invalid_ready() {
+    let fx = Fixture::new();
+    let url = fx.upstream("x");
+    let git = fx.fetch_git();
+    let top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"old-secret\"";
+    let ttl = "branch_ttl = \"3600s\"\nfetch_timeout = \"20s\"";
+    let path = write_config_with(&fx, top, ttl, "");
+    let (cache, cfg) = open_config(&fx, &git, path);
+    let old = current_cred(&cfg, &url);
+    assert_eq!(cache.readiness(&url, Some(&old)), Readiness::Pending);
+    assert!(!cache.path(&url).exists(), "readiness must not clone");
+    assert_eq!(fx.fetches(), 0, "readiness must not fetch");
+
+    cache.ensure(&url, Some(&old), WAIT).await.unwrap();
+    assert_eq!(cache.readiness(&url, Some(&old)), Readiness::Ready);
+
+    write_config_with(&fx, top, "branch_ttl = \"0s\"\nfetch_timeout = \"20s\"", "");
+    cfg.reload().unwrap();
+    fx.touch("revoked");
+    cache.ensure(&url, Some(&old), WAIT).await.unwrap_err();
+    assert_eq!(cache.readiness(&url, Some(&old)), Readiness::Invalid);
+
+    // Other access methods are pending, not inheriting old Ready or Invalid verdicts.
+    let new_top = "allowlist = [\"example.com/acme\"]\n[[credentials]]\nprefix = \"example.com/acme\"\ntoken = \"new-secret\"";
+    write_config_with(
+        &fx,
+        new_top,
+        "branch_ttl = \"0s\"\nfetch_timeout = \"20s\"",
+        "",
+    );
+    cfg.reload().unwrap();
+    let new = current_cred(&cfg, &url);
+    let fetches = fx.fetches();
+    assert_eq!(cache.readiness(&url, Some(&new)), Readiness::Pending);
+    assert_eq!(cache.readiness(&url, None), Readiness::Pending);
+    assert_eq!(fx.fetches(), fetches, "readiness must not fetch");
 }
 
 #[tokio::test]
@@ -856,6 +1379,23 @@ fn open_config(fx: &Fixture, git: &Path, config: PathBuf) -> (Arc<RepoCache>, Ar
     (Arc::new(cache), cfg)
 }
 
+/// [`open_config`], waiting for a previous cache's transient tasks to release the lock.
+async fn reopen_config(
+    fx: &Fixture,
+    git: &Path,
+    config: PathBuf,
+) -> (Arc<RepoCache>, Arc<ConfigHandle>) {
+    let base = format!("file://{}/up/", fx.tmp.path().display());
+    for _ in 0..500 {
+        let cfg = Arc::new(ConfigHandle::load(config.clone()).unwrap());
+        if let Ok(cache) = RepoCache::open(cfg.clone()) {
+            return (Arc::new(cache.with_upstream(&base, git)), cfg);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("cache dir stayed locked after dropping the old cache");
+}
+
 /// Apparent bytes of every file under `dir`.
 fn size(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
@@ -1052,6 +1592,46 @@ async fn warm_list_entries_added_by_reload_are_warmed() {
         assert!(Instant::now() < deadline, "warm_list repo never cloned");
         tokio::time::sleep(SHORT).await;
     }
+}
+
+#[tokio::test]
+async fn fast_clone_completion_does_not_wait_for_the_global_index_queue() {
+    let fx = Fixture::new();
+    let alpha = fx.upstream("alpha");
+    let beta = fx.upstream("beta");
+    let top = format!(
+        "allowlist = [\"example.com/acme\"]\nwarm_list = [\"{alpha}\", \"{beta}\"]\n\
+         [search]\nrepos = [\"{alpha}\", \"{beta}\"]"
+    );
+    let path = write_config_with(&fx, &top, "clone_concurrency = 2", "");
+    let (cache, _cfg) = open_config(&fx, Path::new("git"), path);
+
+    // Hold alpha's write lock so the search writer blocks while indexing alpha.
+    let blocked = cache.lock(&alpha).write_owned().await;
+    let alpha_task = {
+        let (cache, alpha) = (cache.clone(), alpha.clone());
+        tokio::spawn(async move { cache.ensure(&alpha, None, WAIT).await })
+    };
+    let deadline = Instant::now() + WAIT;
+    while !cache.path(&alpha).exists() || !cache.search_index().status(&cache).running {
+        assert!(
+            Instant::now() < deadline,
+            "alpha was never queued for indexing"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // A different repo's fast clone must complete even though the single writer is busy.
+    let res = cache.ensure(&beta, None, Duration::from_secs(2)).await;
+    assert!(
+        res.is_ok(),
+        "fast clone waited for the global index queue: {:?}",
+        res.err().map(|e| e.error.code)
+    );
+
+    drop(blocked);
+    alpha_task.await.unwrap().unwrap();
+    cache.search_index().wait_idle().await;
 }
 
 #[tokio::test]

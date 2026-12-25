@@ -5,9 +5,11 @@ mod error;
 mod params;
 mod primitive;
 mod response;
+mod search;
 
 pub use cursor::*;
 pub use error::*;
 pub use params::*;
 pub use primitive::*;
 pub use response::*;
+pub use search::*;

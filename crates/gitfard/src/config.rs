@@ -1,6 +1,6 @@
 //! Server configuration (spec §4.1): TOML loading, validation, and SIGHUP hot reload.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,54 @@ pub struct Config {
     pub credentials: Vec<Credential>,
     #[serde(default)]
     pub client_tokens: Vec<ClientToken>,
+    #[serde(default)]
+    pub search: SearchConfig,
+}
+
+/// Cross-repository search is enabled only when `[search].repos` is non-empty.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchConfig {
+    /// Canonical URLs of repositories to index; only entries also in `warm_list` and authorised
+    /// by the allowlist/denylist are indexed.
+    #[serde(default)]
+    pub repos: Vec<String>,
+    /// Optional business glossary: primary code word -> aliases used by a question. Applied at
+    /// query time so editing aliases never requires reindexing documents.
+    #[serde(default)]
+    pub glossary: BTreeMap<String, Vec<String>>,
+    /// Tantivy writer threads (restart-only). Bounded away from the Tokio request path.
+    #[serde(default = "default_index_threads")]
+    pub index_threads: usize,
+    /// Tantivy writer memory budget in bytes (restart-only), split across `index_threads`.
+    #[serde(default = "default_writer_memory", deserialize_with = "bytes")]
+    pub writer_memory: u64,
+    /// Pending per-repo index jobs before they coalesce into one full reconcile.
+    #[serde(default = "default_queue_limit")]
+    pub queue_limit: usize,
+    /// Optional case-sensitive character trigrams on segment text for `literal` queries.
+    /// Changing it triggers a side-by-side index rebuild.
+    #[serde(default)]
+    pub trigrams: bool,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        SearchConfig {
+            repos: Vec::new(),
+            glossary: BTreeMap::new(),
+            index_threads: default_index_threads(),
+            writer_memory: default_writer_memory(),
+            queue_limit: default_queue_limit(),
+            trigrams: false,
+        }
+    }
+}
+
+impl SearchConfig {
+    pub fn is_enabled(&self) -> bool {
+        !self.repos.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -211,6 +259,29 @@ impl Config {
         canonicalize_all(&mut c.allowlist, "allowlist")?;
         canonicalize_all(&mut c.denylist, "denylist")?;
         canonicalize_all(&mut c.warm_list, "warm_list")?;
+        canonicalize_all(&mut c.search.repos, "search.repos")?;
+        for (word, aliases) in &c.search.glossary {
+            if word.trim().is_empty() {
+                return Err(err("search.glossary: key must not be blank"));
+            }
+            if aliases.iter().any(|a| a.trim().is_empty()) {
+                return Err(err(format!(
+                    "search.glossary {:?}: alias must not be blank",
+                    word.trim()
+                )));
+            }
+        }
+        if c.search.index_threads == 0 {
+            return Err(err("search.index_threads must be at least 1"));
+        }
+        if c.search.writer_memory / (c.search.index_threads as u64) < 15_000_000 {
+            return Err(err(
+                "search.writer_memory must be at least 15MB per index thread",
+            ));
+        }
+        if c.search.queue_limit == 0 {
+            return Err(err("search.queue_limit must be at least 1"));
+        }
         for t in &mut c.client_tokens {
             if let Some(scope) = &mut t.scope {
                 canonicalize_all(scope, &format!("client_tokens {:?} scope", t.id))?;
@@ -316,6 +387,8 @@ fn keep_restart_only(old: &Config, new: &mut Config) {
     keep!(server.scan_threads);
     keep!(server.log_format);
     keep!(cache.blob_lru);
+    keep!(search.index_threads);
+    keep!(search.writer_memory);
 }
 
 // ---- value parsers ----
@@ -406,6 +479,18 @@ fn default_blob_lru_max_object() -> u64 {
 
 fn default_clone_concurrency() -> usize {
     2
+}
+
+fn default_index_threads() -> usize {
+    1
+}
+
+fn default_writer_memory() -> u64 {
+    50_000_000
+}
+
+fn default_queue_limit() -> usize {
+    256
 }
 
 fn default_host_concurrency() -> usize {

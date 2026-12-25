@@ -86,6 +86,106 @@ async fn prim(
     }
 }
 
+async fn search_code(
+    State(seen): State<Arc<Seen>>,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    seen.hits.fetch_add(1, Ordering::SeqCst);
+    seen.bodies
+        .lock()
+        .unwrap()
+        .push(("search_code".into(), body.clone()));
+    if !authed(&h) {
+        return err(
+            ErrorCode::Unauthenticated,
+            "missing, invalid or expired token",
+        );
+    }
+    let query = body["query"].as_str().unwrap_or_default();
+    match query {
+        "denied" => err(ErrorCode::NotFound, "repository not found"),
+        "ready-empty" | "partial-empty" | "not-ready" => {
+            let coverage = match query {
+                "ready-empty" => "ready",
+                "partial-empty" => "partial",
+                _ => "not_ready",
+            };
+            Json(json!({
+                "hits": [],
+                "diagnostics": {"route": "token", "warnings": [], "coverage": coverage}
+            }))
+            .into_response()
+        }
+        "auto-fallback" => Json(json!({
+            "hits": [{
+                "repo": "example.com/acme/alpha",
+                "resolved_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "path": "src/a.rs",
+                "start_line": 1,
+                "end_line": 1,
+                "lang": "rust",
+                "symbol": null,
+                "snippet": "fn a() {}\n"
+            }],
+            "diagnostics": {
+                "route": "words",
+                "warnings": ["auto_fallback"],
+                "coverage": "ready"
+            }
+        }))
+        .into_response(),
+        "glossary-only" => Json(json!({
+            "hits": [{
+                "repo": "example.com/acme/beta",
+                "resolved_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "path": "src/b.rs",
+                "start_line": 1,
+                "end_line": 1,
+                "lang": "rust",
+                "symbol": null,
+                "snippet": "fn b() {}\n"
+            }],
+            "diagnostics": {
+                "route": "words",
+                "warnings": ["glossary_concepts_only"],
+                "coverage": "ready"
+            }
+        }))
+        .into_response(),
+        _ => Json(json!({
+            "hits": [
+                {
+                    "repo": "example.com/acme/alpha",
+                    "resolved_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "path": "src/a.rs",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "lang": "rust",
+                    "symbol": null,
+                    "snippet": "fn a() {}\n"
+                },
+                {
+                    "repo": "example.com/acme/beta",
+                    "resolved_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "path": "src/b.rs",
+                    "start_line": 10,
+                    "end_line": 11,
+                    "lang": "rust",
+                    "symbol": "b",
+                    "snippet": "fn b() {}\n"
+                }
+            ],
+            "diagnostics": {
+                "route": "token",
+                "warnings": ["context_budget_truncated"],
+                "coverage": "partial"
+            }
+        }))
+        .into_response(),
+    }
+}
+
 async fn whoami(h: HeaderMap) -> Response {
     if !authed(&h) {
         return err(ErrorCode::Unauthenticated, "nope");
@@ -105,6 +205,7 @@ impl Stub {
         let app = Router::new()
             .route("/v1/whoami", get(whoami))
             .route("/v1/{p}", post(prim))
+            .route("/v2/search_code", post(search_code))
             .with_state(seen.clone());
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.set_nonblocking(true).unwrap();
@@ -453,6 +554,192 @@ fn config_precedence_flag_over_env_over_file() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(4), "env token beats file");
+}
+
+#[test]
+fn search_preserves_each_commit_and_diagnostics() {
+    let s = Stub::start();
+    let o = s.run(&["search", "multi"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(
+        s.last_body(),
+        ("search_code".into(), json!({"query": "multi"}))
+    );
+
+    let out = stdout(&o);
+    let alpha = out
+        .lines()
+        .find(|l| l.starts_with("example.com/acme/alpha "))
+        .unwrap_or_else(|| panic!("no alpha hit: {out}"));
+    assert!(alpha.contains("src/a.rs"), "{alpha}");
+    assert!(alpha.contains("1-2"), "{alpha}");
+    assert!(
+        alpha.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        "{alpha}"
+    );
+    let beta = out
+        .lines()
+        .find(|l| l.starts_with("example.com/acme/beta "))
+        .unwrap_or_else(|| panic!("no beta hit: {out}"));
+    assert!(beta.contains("src/b.rs"), "{beta}");
+    assert!(beta.contains("10-11"), "{beta}");
+    assert!(
+        beta.contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        "{beta}"
+    );
+    assert!(out.contains("fn a() {}\n"), "{out}");
+    assert!(out.contains("fn b() {}\n"), "{out}");
+    assert!(
+        out.find("example.com/acme/alpha").unwrap() < out.find("example.com/acme/beta").unwrap()
+    );
+
+    let diagnostics = stderr(&o);
+    assert!(diagnostics.contains("route=token"), "{diagnostics}");
+    assert!(diagnostics.contains("coverage=partial"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("context_budget_truncated"),
+        "{diagnostics}"
+    );
+    assert!(
+        !out.contains("[resolved_commit=") && !diagnostics.contains("[resolved_commit="),
+        "no fabricated single-repo footer: {out} {diagnostics}"
+    );
+
+    // --json prints only the complete response object; no footer on either stream.
+    let o = s.run(&["--json", "search", "multi"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        v["hits"][0]["resolved_commit"],
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    assert_eq!(
+        v["hits"][1]["resolved_commit"],
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    );
+    assert_eq!(v["diagnostics"]["route"], "token");
+    assert_eq!(v["diagnostics"]["coverage"], "partial");
+    assert_eq!(
+        v["diagnostics"]["warnings"],
+        json!(["context_budget_truncated"])
+    );
+    assert_eq!(stderr(&o), "");
+
+    // Ready with no hits exits 1 like grep; partial or not-ready does not claim absence.
+    let o = s.run(&["search", "ready-empty"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    assert!(stderr(&o).contains("coverage=ready"), "{}", stderr(&o));
+    for (query, coverage) in [("partial-empty", "partial"), ("not-ready", "not_ready")] {
+        let o = s.run(&["search", query]);
+        assert_eq!(o.status.code(), Some(0), "{query}: {}", stderr(&o));
+        assert_eq!(stdout(&o), "");
+        let diagnostics = stderr(&o);
+        assert!(
+            diagnostics.contains(&format!("coverage={coverage}")),
+            "{diagnostics}"
+        );
+        assert!(
+            diagnostics.contains("zero hits do not prove"),
+            "must not assert no match under {coverage}: {diagnostics}"
+        );
+    }
+
+    // Domain errors keep their exit code and never echo an unauthorized repository.
+    let o = s.run(&["search", "denied", "--repo", "example.com/acme/forbidden"]);
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    assert_eq!(stderr(&o), "gitfar: not_found: repository not found\n");
+}
+
+#[test]
+fn search_flags_map_to_shared_request_and_reject_rev_or_cursor() {
+    let s = Stub::start();
+    let o = s.run(&[
+        "search",
+        "hello world",
+        "--mode",
+        "token",
+        "--repo",
+        "example.com/acme/alpha",
+        "--repo",
+        "example.com/acme/beta",
+        "--lang",
+        "rust",
+        "--path-prefix",
+        "src",
+        "--k",
+        "5",
+        "--prefer",
+        "tests",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(
+        s.last_body(),
+        (
+            "search_code".into(),
+            json!({
+                "query": "hello world",
+                "mode": "token",
+                "repos": ["example.com/acme/alpha", "example.com/acme/beta"],
+                "lang": "rust",
+                "path_prefix": "src",
+                "k": 5,
+                "prefer": "tests"
+            })
+        )
+    );
+
+    let before = s.seen.hits.load(Ordering::SeqCst);
+    for args in [
+        &["search", "q", "--rev", "main"][..],
+        &["search", "q", "--cursor", "CUR"],
+        &["search", "q", "--prefer", "bogus"],
+    ] {
+        let o = s.run(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+    }
+    assert_eq!(
+        s.seen.hits.load(Ordering::SeqCst),
+        before,
+        "usage errors must not reach the server"
+    );
+
+    for mode in ["words", "auto", "literal"] {
+        let o = s.run(&["search", "q", "--mode", mode]);
+        assert_eq!(o.status.code(), Some(0), "{mode}: {}", stderr(&o));
+        assert_eq!(s.last_body().1["mode"], mode);
+    }
+}
+
+#[test]
+fn search_displays_actual_route_and_fallback_warnings() {
+    let s = Stub::start();
+    let o = s.run(&["search", "auto-fallback"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let diagnostics = stderr(&o);
+    assert!(diagnostics.contains("route=words"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("warnings=auto_fallback"),
+        "{diagnostics}"
+    );
+    assert!(stdout(&o).contains("src/a.rs"), "{}", stdout(&o));
+
+    let o = s.run(&["--json", "search", "auto-fallback"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["diagnostics"]["route"], "words");
+    assert_eq!(v["diagnostics"]["warnings"], json!(["auto_fallback"]));
+
+    let o = s.run(&["search", "glossary-only"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let diagnostics = stderr(&o);
+    assert!(diagnostics.contains("route=words"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("warnings=glossary_concepts_only"),
+        "{diagnostics}"
+    );
 }
 
 #[test]
