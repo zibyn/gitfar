@@ -34,6 +34,21 @@ const SYNTH_HOST: &str = "example.com/synth";
 const HIDDEN: &str = "example.com/other/hidden-distractor";
 const SYNTH_SEED: u64 = 0x5EED_1234_5678_9ABC;
 
+fn complete_generations(cache_dir: &Path) -> Vec<String> {
+    let mut names: Vec<(u64, String)> = std::fs::read_dir(cache_dir.join("search.generations"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let n: u64 = name.strip_prefix("gen-")?.parse().ok()?;
+            (e.path().join("meta.json").is_file()).then_some((n, name))
+        })
+        .collect();
+    names.sort_by_key(|(n, _)| *n);
+    names.into_iter().map(|(_, name)| name).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Common query, outcome and metric model
 // ---------------------------------------------------------------------------
@@ -2347,11 +2362,22 @@ async fn two_repo_verification() {
 
     // Rollback to the retained no-trigram generation; auth tightening and incremental
     // publication must still apply.
-    let manifest: Value = serde_json::from_str(
-        &std::fs::read_to_string(fx.cache_dir.join("search.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    let previous_generation = manifest["previous"].as_str().unwrap().to_owned();
+    assert!(
+        !fx.cache_dir.join("search.manifest.json").exists(),
+        "generations must be derived from the search link and directories"
+    );
+    let generations = complete_generations(&fx.cache_dir);
+    assert_eq!(generations.len(), 2, "{generations:?}");
+    let active_link = std::fs::read_link(fx.cache_dir.join("search")).unwrap();
+    let active_generation = active_link
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let previous_generation = generations
+        .into_iter()
+        .find(|g| g != &active_generation)
+        .expect("retained rollback generation");
     assert_eq!(previous_generation, off_generation);
     let src = std::fs::read_to_string(&fx.config_path).unwrap();
     let updated = src.replace("trigrams = true", "trigrams = false");
@@ -2365,6 +2391,7 @@ async fn two_repo_verification() {
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(format!("search.generations/{previous_generation}"), &link)
                 .unwrap();
+            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
         })
         .await;
     fx.cache.refresh(ALPHA, None).await;
@@ -2383,6 +2410,15 @@ async fn two_repo_verification() {
     assert!(!rolled_summary.has_trigrams);
     assert_eq!(rolled_summary.indexed_repos, 2);
     assert_eq!(rolled_summary.not_ready_repos, 0);
+    assert!(
+        !fx.cache_dir.join("search.manifest.json").exists(),
+        "restart recovery must not recreate a manifest"
+    );
+    assert_eq!(
+        complete_generations(&fx.cache_dir),
+        vec![previous_generation.clone(), active_generation.clone()],
+        "manual link rollback must retain the original active generation as the new rollback"
+    );
     // Scoped token still only sees ALPHA; beta explicitly denied; distractor stays gone.
     let (st, rolled_scoped_reset) = eval::http_json(
         server.api,

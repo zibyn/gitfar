@@ -17,6 +17,30 @@ fn hit_paths(r: &Value) -> Vec<&str> {
         .collect()
 }
 
+fn complete_generations(cache_dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<(u64, String)> = std::fs::read_dir(cache_dir.join("search.generations"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let n: u64 = name.strip_prefix("gen-")?.parse().ok()?;
+            (e.path().join("meta.json").is_file()).then_some((n, name))
+        })
+        .collect();
+    names.sort_by_key(|(n, _)| *n);
+    names.into_iter().map(|(_, name)| name).collect()
+}
+
+fn link_generation(cache_dir: &std::path::Path) -> String {
+    std::fs::read_link(cache_dir.join("search"))
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn trigram_fixture(repo: &str, files: &[(&str, &[u8])]) -> Fixture {
     let repos: Vec<support::RepoSpec<'_>> = vec![(repo, files)];
     let spec = ConfigSpec::new(&["example.com/acme"], &[repo])
@@ -315,18 +339,25 @@ async fn switch_serves_only_ready_schema() {
 
     // Roll back to the retained no-tri generation and restart while trigrams are disabled. The
     // old directory serves full internal words without assuming a `tri` field exists.
-    let manifest: Value = serde_json::from_str(
-        &std::fs::read_to_string(fx.cache_dir.join("search.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    let previous_generation = manifest["previous"].as_str().unwrap().to_owned();
-    assert_eq!(previous_generation, generation_off, "{manifest}");
+    assert!(
+        !fx.cache_dir.join("search.manifest.json").exists(),
+        "generations must be derived from the search link and directories"
+    );
+    assert_eq!(link_generation(&fx.cache_dir), generation_on);
+    let generations = complete_generations(&fx.cache_dir);
+    assert_eq!(generations.len(), 2, "{generations:?}");
+    let previous_generation = generations
+        .into_iter()
+        .find(|g| g != &generation_on)
+        .expect("retained rollback generation");
+    assert_eq!(previous_generation, generation_off);
     let fx = fx
         .reopen_cache_after(|cache_dir| {
             let link = cache_dir.join("search");
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(format!("search.generations/{previous_generation}"), &link)
                 .unwrap();
+            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
         })
         .await;
     fx.cache.refresh(SWITCH_REPO, None).await;
@@ -340,6 +371,16 @@ async fn switch_serves_only_ready_schema() {
         "{rolled}"
     );
     assert_eq!(rolled["rollback_available"], true, "{rolled}");
+    assert_eq!(link_generation(&fx.cache_dir), generation_off);
+    assert_eq!(
+        complete_generations(&fx.cache_dir),
+        vec![generation_off.clone(), generation_on.clone()],
+        "manual link rollback must retain the original active generation as the new rollback"
+    );
+    assert!(
+        !fx.cache_dir.join("search.manifest.json").exists(),
+        "restart recovery must not recreate a manifest"
+    );
     assert!(full_word_hits(&fx).await);
     assert!(partial_is_rejected(&fx).await);
 

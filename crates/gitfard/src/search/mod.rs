@@ -1376,7 +1376,7 @@ async fn rebuild_inner(cache: &Arc<RepoCache>, search: &Search) -> Result<(), Re
         return Err(RebuildError::Paused);
     }
     drop(slot.lock().unwrap().take());
-    let switched = match ops::activate(&cache_dir, &build_dir, build_rules) {
+    let switched = match ops::activate(&cache_dir, &build_dir) {
         Ok(s) => s,
         Err(e) => {
             ops::discard_build(&build_dir);

@@ -5,19 +5,20 @@
 //! - `search` — symlink to the active generation directory under `search.generations/`
 //!   (a legacy real `search/` directory is still accepted and migrated on the first switch);
 //! - `search.generations/gen-<n>/` — complete index generations (active and retained rollback);
-//! - `search.generations/build-<n>/` — an in-progress replacement build;
-//! - `search.manifest.json` — current/previous/pending generation ids and rules, used to pin
-//!   the last successful switch across crashes and restarts.
+//! - `search.generations/build-<n>/` — an in-progress replacement build.
+//!
+//! The symlink is authoritative for the active generation and the generation directories are
+//! the complete set: switching, manual rollback, recovery and disk accounting all derive from
+//! the filesystem, with one highest-numbered other complete generation retained as rollback.
 
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 pub const GENERATIONS_DIR: &str = "search.generations";
-pub const MANIFEST_FILE: &str = "search.manifest.json";
+const LEGACY_MANIFEST_FILE: &str = "search.manifest.json";
 
 /// Persistent index bytes by lifecycle, counted without following the active symlink twice.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -26,20 +27,6 @@ pub struct IndexUsage {
     pub building: u64,
     pub rollback: u64,
     pub total: u64,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Manifest {
-    #[serde(default)]
-    current: Option<String>,
-    #[serde(default)]
-    previous: Option<String>,
-    #[serde(default)]
-    pending: Option<String>,
-    #[serde(default)]
-    rules: Option<String>,
-    #[serde(default)]
-    switched_at_unix: Option<u64>,
 }
 
 /// Result of switching the active symlink to a freshly validated generation.
@@ -53,27 +40,12 @@ fn gens_dir(cache_dir: &Path) -> PathBuf {
     cache_dir.join(GENERATIONS_DIR)
 }
 
-fn manifest_path(cache_dir: &Path) -> PathBuf {
-    cache_dir.join(MANIFEST_FILE)
+fn remove_legacy_manifest(cache_dir: &Path) {
+    let _ = fs::remove_file(cache_dir.join(LEGACY_MANIFEST_FILE));
 }
 
 fn active_link(cache_dir: &Path) -> PathBuf {
     cache_dir.join("search")
-}
-
-fn read_manifest(cache_dir: &Path) -> Option<Manifest> {
-    let raw = fs::read_to_string(manifest_path(cache_dir)).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-fn write_manifest(cache_dir: &Path, manifest: &Manifest) -> Result<(), String> {
-    let _ = fs::create_dir_all(cache_dir);
-    let tmp = cache_dir.join(format!(".{MANIFEST_FILE}.tmp-{}", std::process::id()));
-    let data = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
-    fs::write(&tmp, data)
-        .and_then(|_| fs::rename(&tmp, manifest_path(cache_dir)))
-        .map_err(|e| format!("write search manifest: {e}"))?;
-    Ok(())
 }
 
 fn has_index(dir: &Path) -> bool {
@@ -111,6 +83,21 @@ fn generation_number(name: &str) -> u64 {
     name.strip_prefix("gen-")
         .and_then(|digits| digits.parse().ok())
         .unwrap_or(0)
+}
+
+/// Complete `gen-*` directories, ordered by generation number.
+fn complete_generations(cache_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(gens_dir(cache_dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name.starts_with("gen-") && is_generation_dir(&entry.path())).then_some(name)
+        })
+        .collect();
+    names.sort_by_key(|name| generation_number(name));
+    names
 }
 
 fn next_number(cache_dir: &Path) -> u64 {
@@ -164,35 +151,35 @@ fn replace_symlink(cache_dir: &Path, generation: &str) -> Result<(), String> {
     })
 }
 
+fn legacy_dir_active(cache_dir: &Path) -> bool {
+    let link = active_link(cache_dir);
+    fs::symlink_metadata(&link).is_ok_and(|m| m.is_dir() && !m.is_symlink())
+}
+
+/// Complete generation named by the active symlink, if the link is valid.
+fn linked_complete_generation(cache_dir: &Path) -> Option<String> {
+    let link = active_link(cache_dir);
+    if !fs::symlink_metadata(&link).is_ok_and(|m| m.is_symlink()) {
+        return None;
+    }
+    link_target_name(cache_dir, &link).filter(|n| is_generation_dir(&gen_path(cache_dir, n)))
+}
+
 /// Moves a legacy real `search/` directory into the generations store and points the symlink at
 /// it, so a side-by-side rebuild never overwrites the old directory. Returns its generation name.
-fn migrate_legacy_dir(cache_dir: &Path, manifest: &mut Manifest) -> Result<Option<String>, String> {
+fn migrate_legacy_dir(cache_dir: &Path) -> Result<Option<String>, String> {
+    if !legacy_dir_active(cache_dir) {
+        return Ok(current_generation(cache_dir));
+    }
     let link = active_link(cache_dir);
-    let Ok(meta) = fs::symlink_metadata(&link) else {
-        return Ok(None);
-    };
-    if meta.is_symlink() {
-        return Ok(link_target_name(cache_dir, &link));
-    }
-    if !meta.is_dir() {
-        return Ok(None);
-    }
     fs::create_dir_all(gens_dir(cache_dir)).map_err(|e| e.to_string())?;
     let n = next_number(cache_dir);
     let name = format!("gen-{n}");
     let dest = gen_path(cache_dir, &name);
     fs::rename(&link, &dest).map_err(|e| format!("migrate legacy search dir: {e}"))?;
-    // Journal the migration before exposing the symlink so a crash cannot lose the directory.
-    manifest.previous = manifest
-        .previous
-        .take()
-        .filter(|p| p != &name && is_generation_dir(&gen_path(cache_dir, p)));
-    manifest.current = Some(name.clone());
-    manifest.pending = None;
-    write_manifest(cache_dir, manifest)?;
     if let Err(e) = replace_symlink(cache_dir, &name) {
         // Best-effort rollback to the real directory layout.
-        let _ = fs::remove_file(active_link(cache_dir));
+        let _ = fs::remove_file(&link);
         let _ = fs::rename(&dest, &link);
         return Err(e);
     }
@@ -201,13 +188,8 @@ fn migrate_legacy_dir(cache_dir: &Path, manifest: &mut Manifest) -> Result<Optio
 
 /// Promotes a validated build directory to the active generation atomically. A legacy directory
 /// layout is migrated first; a crash before or after the symlink swap is resolved by [`recover`].
-pub fn activate(cache_dir: &Path, build_dir: &Path, rules: &str) -> Result<Switched, String> {
-    let mut manifest = read_manifest(cache_dir).unwrap_or_default();
-    let old_current = migrate_legacy_dir(cache_dir, &mut manifest)?;
-    let old_previous = manifest
-        .previous
-        .clone()
-        .filter(|p| Some(p) != old_current.as_ref() && is_generation_dir(&gen_path(cache_dir, p)));
+pub fn activate(cache_dir: &Path, build_dir: &Path) -> Result<Switched, String> {
+    let old_current = migrate_legacy_dir(cache_dir)?;
 
     let n = next_number(cache_dir);
     let new_name = format!("gen-{n}");
@@ -215,134 +197,62 @@ pub fn activate(cache_dir: &Path, build_dir: &Path, rules: &str) -> Result<Switc
     fs::rename(build_dir, &new_dir)
         .map_err(|e| format!("promote build {}: {e}", build_dir.display()))?;
 
-    manifest.current = old_current.clone();
-    manifest.previous = old_previous.clone();
-    manifest.pending = Some(new_name.clone());
-    manifest.rules = Some(rules.to_owned());
-    manifest.switched_at_unix = None;
-    if let Err(e) = write_manifest(cache_dir, &manifest) {
-        let _ = fs::rename(&new_dir, build_dir);
-        return Err(e);
-    }
-
     if let Err(e) = replace_symlink(cache_dir, &new_name) {
-        // The swap never happened: restore the old manifest and keep the old directory active.
-        manifest.pending = None;
-        let _ = write_manifest(cache_dir, &manifest);
+        // The swap never happened: keep the old generation active and restore the build dir.
         let _ = fs::rename(&new_dir, build_dir);
         return Err(e);
     }
 
-    manifest.current = Some(new_name.clone());
-    manifest.previous = old_current.clone();
-    manifest.pending = None;
-    manifest.switched_at_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_secs());
-    let write_res = write_manifest(cache_dir, &manifest);
-    if let Some(old) = &old_previous {
-        if Some(old) != old_current.as_ref() && old != &new_name {
-            let _ = fs::remove_dir_all(gen_path(cache_dir, old));
-        }
-    }
-    write_res?;
+    // Keep the new active generation and the previous one for rollback; drop any other
+    // generation left from older switches.
+    cleanup_builds(
+        cache_dir,
+        &[new_name.as_str(), old_current.as_deref().unwrap_or("")],
+    );
     Ok(Switched {
         generation: new_name,
         previous: old_current,
     })
 }
 
-/// Resolves restart state: the active symlink (authoritative for the last successful switch),
-/// falling back to the manifest and then to any complete generation. Cleans crashed builds and
-/// generations older than the retained rollback, and repairs the symlink if needed.
+/// Resolves restart state from the filesystem: the active symlink when valid, otherwise the
+/// highest complete generation, repairing the link. Cleans crashed builds and extra generations,
+/// keeping only the active generation and the highest other complete generation as rollback.
 pub fn recover(cache_dir: &Path) {
+    remove_legacy_manifest(cache_dir);
     let link = active_link(cache_dir);
-    let link_meta = fs::symlink_metadata(&link);
-    let is_link = link_meta.as_ref().is_ok_and(|m| m.is_symlink());
-    if link_meta
-        .as_ref()
-        .is_ok_and(|m| m.is_dir() && !m.is_symlink())
-    {
+    if legacy_dir_active(cache_dir) {
         // Legacy real directory: keep it active; clean stale in-progress builds only.
         cleanup_in_progress(cache_dir);
         return;
     }
-    let manifest = read_manifest(cache_dir);
-    let mut names: Vec<String> = fs::read_dir(gens_dir(cache_dir))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            (name.starts_with("gen-") && is_generation_dir(&e.path())).then_some(name)
-        })
-        .collect();
-    names.sort_by_key(|name| generation_number(name));
-
-    let link_name = if is_link {
-        link_target_name(cache_dir, &link).filter(|n| is_generation_dir(&gen_path(cache_dir, n)))
-    } else {
-        None
-    };
-    let manifest = manifest.unwrap_or_default();
-    let current = link_name
-        .clone()
-        .or_else(|| {
-            manifest
-                .current
-                .clone()
-                .filter(|n| is_generation_dir(&gen_path(cache_dir, n)))
-        })
-        .or_else(|| {
-            manifest
-                .previous
-                .clone()
-                .filter(|n| is_generation_dir(&gen_path(cache_dir, n)))
-        })
-        .or_else(|| names.last().cloned());
+    let names = complete_generations(cache_dir);
+    let link_name = linked_complete_generation(cache_dir);
+    let current = link_name.clone().or_else(|| names.last().cloned());
 
     let Some(current) = current else {
         // Broken link or no complete generation: clear stale artifacts so the next build starts clean.
-        if is_link {
+        if fs::symlink_metadata(&link).is_ok_and(|m| m.is_symlink()) {
             let _ = fs::remove_file(&link);
         }
         cleanup_in_progress(cache_dir);
         let _ = fs::remove_dir_all(gens_dir(cache_dir));
-        let _ = fs::remove_file(manifest_path(cache_dir));
         return;
     };
 
-    if !(is_link && link_name.as_deref() == Some(current.as_str())) {
+    if link_name.as_deref() != Some(current.as_str()) {
         let _ = replace_symlink(cache_dir, &current);
     }
 
-    let previous = if manifest.current.as_deref() == Some(current.as_str()) {
-        manifest.previous.clone()
-    } else if manifest.pending.as_deref() == Some(current.as_str())
-        || manifest.previous.as_deref() == Some(current.as_str())
-    {
-        // Crash between symlink swap and manifest finalize, or an operator rollback via symlink:
-        // the previously active generation becomes the retained rollback.
-        manifest.current.clone()
-    } else {
-        manifest.previous.clone()
-    }
-    .filter(|p| p != &current && is_generation_dir(&gen_path(cache_dir, p)));
-
-    // Keep exactly the active generation and one retained rollback; drop crashed builds/orphans.
+    let previous = names
+        .iter()
+        .rev()
+        .find(|name| name.as_str() != current)
+        .cloned();
     cleanup_builds(
         cache_dir,
         &[current.as_str(), previous.as_deref().unwrap_or("")],
     );
-    let resolved = Manifest {
-        current: Some(current),
-        previous,
-        pending: None,
-        rules: manifest.rules,
-        switched_at_unix: manifest.switched_at_unix,
-    };
-    let _ = write_manifest(cache_dir, &resolved);
 }
 
 fn cleanup_builds(cache_dir: &Path, keep: &[&str]) {
@@ -371,28 +281,24 @@ fn cleanup_in_progress(cache_dir: &Path) {
     }
 }
 
-/// Generation name currently active (following the symlink or manifest); `None` for a legacy
-/// real `search/` directory or an absent index.
+/// Generation name currently active: the valid `search` symlink target, or the highest complete
+/// `gen-*` when the link is missing or unusable; `None` for a legacy real `search/` directory
+/// or an absent index.
 pub fn current_generation(cache_dir: &Path) -> Option<String> {
-    let link = active_link(cache_dir);
-    if fs::symlink_metadata(&link).is_ok_and(|m| m.is_symlink()) {
-        if let Some(name) = link_target_name(cache_dir, &link) {
-            if is_generation_dir(&gen_path(cache_dir, &name)) {
-                return Some(name);
-            }
-        }
+    if legacy_dir_active(cache_dir) {
+        return None;
     }
-    read_manifest(cache_dir)
-        .and_then(|m| m.current)
-        .filter(|n| is_generation_dir(&gen_path(cache_dir, n)))
+    linked_complete_generation(cache_dir).or_else(|| complete_generations(cache_dir).pop())
 }
 
-/// Retained rollback generation name, when one exists and differs from the active generation.
+/// Retained rollback generation name: the highest numbered complete generation other than the
+/// active one, when one exists.
 pub fn current_previous(cache_dir: &Path) -> Option<String> {
     let current = current_generation(cache_dir)?;
-    read_manifest(cache_dir)
-        .and_then(|m| m.previous)
-        .filter(|p| p != &current && is_generation_dir(&gen_path(cache_dir, p)))
+    complete_generations(cache_dir)
+        .into_iter()
+        .rev()
+        .find(|name| name != &current)
 }
 
 /// Whether a complete retained rollback directory is available.
@@ -433,30 +339,14 @@ pub fn index_usage(cache_dir: &Path) -> IndexUsage {
             .unwrap_or(0)
     };
     let total_gens: u64 = entries.iter().map(|(_, size)| *size).sum();
-    let manifest = read_manifest(cache_dir).unwrap_or_default();
-    let link_name = if is_link {
-        link_target_name(cache_dir, &link).filter(|n| entries.iter().any(|(e, _)| e == n))
-    } else {
+    let active_name = if legacy_bytes > 0 {
         None
+    } else {
+        current_generation(cache_dir).filter(|n| entries.iter().any(|(e, _)| e == n))
     };
-    let active_name = link_name.or_else(|| {
-        (!is_link && legacy_bytes == 0)
-            .then(|| {
-                manifest
-                    .current
-                    .clone()
-                    .filter(|n| entries.iter().any(|(e, _)| e == n))
-            })
-            .flatten()
-    });
-    let previous_name = manifest
-        .previous
+    let previous_name = current_previous(cache_dir)
         .filter(|n| entries.iter().any(|(e, _)| e == n))
         .filter(|n| Some(n) != active_name.as_ref());
-    let pending_name = manifest
-        .pending
-        .filter(|n| entries.iter().any(|(e, _)| e == n))
-        .filter(|n| Some(n) != active_name.as_ref() && Some(n) != previous_name.as_ref());
 
     let active = if legacy_bytes > 0 {
         legacy_bytes
@@ -464,12 +354,11 @@ pub fn index_usage(cache_dir: &Path) -> IndexUsage {
         active_name.as_deref().map(size_of).unwrap_or(0)
     };
     let rollback = previous_name.as_deref().map(size_of).unwrap_or(0);
-    let mut building = pending_name.as_deref().map(size_of).unwrap_or(0);
-    building += entries
+    let building: u64 = entries
         .iter()
         .filter(|(name, _)| name.starts_with("build-"))
         .map(|(_, size)| *size)
-        .sum::<u64>();
+        .sum();
     IndexUsage {
         active,
         building,

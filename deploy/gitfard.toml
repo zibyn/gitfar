@@ -34,9 +34,9 @@ negative_cache_ttl = "5m"
 
 # Cross-repository search (`POST /v2/search_code`). Disabled while repos is empty;
 # only entries that are also in warm_list and authorized by the allowlist are indexed.
-# The persistent index lives under `cache_dir/search` (a link to a generation under
-# `cache_dir/search.generations/`) plus a retained rollback generation, all counted
-# toward `disk_budget`; below `disk_min_free` index writes and rebuilds pause.
+# The persistent index lives under `cache_dir/search` (a link to the active `gen-*`
+# directory under `cache_dir/search.generations/`) plus one retained rollback generation,
+# all counted toward `disk_budget`; below `disk_min_free` index writes and rebuilds pause.
 [search]
 repos = []
 index_threads = 1                # restart; Tantivy writer threads, bounded away from Tokio

@@ -249,7 +249,7 @@
 ### 4.5 失败门禁与回退
 
 - 失败判据：越权命中/候选、原文误报、错误 SHA、补读坐标不一致、协议字段退化、单仓 grep 匹配/顺序/计数/续读变化、并发读或增量读错误均为直接失败。两份语料均为 0；`incomplete=false`。
-- 千仓回退与双仓同一机制：停进程→读 `cache_dir/search.manifest.json` 的 `previous`→把 `cache_dir/search` 指向 `search.generations/<previous>`→启动；当前配置的授权/清单在回退后重新过滤。双仓已实际执行回退（3.4），千仓构建保留关闭代际且 `rollback_available=true`，未在千仓用例内再次重启切换。
+- 千仓回退与双仓同一机制：停进程→由 `/status` 的 `generation`/`rollback_available` 和 `cache_dir/search.generations/` 下的完整 `gen-*` 目录确定回退代→把 `cache_dir/search` 指向该代目录→启动；当前配置的授权/清单在回退后重新过滤，原活跃代成为新的回退代。双仓已实际执行回退（3.4），千仓构建保留关闭代际且 `rollback_available=true`，未在千仓用例内再次重启切换。
 - 未改动生产配置：仓库 `deploy/gitfard.toml` 的 `trigrams` 仍为默认 `false`。
 
 ## 5. 真实样本（单独出表，未用合成结果替代）
