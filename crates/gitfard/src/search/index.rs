@@ -18,7 +18,7 @@ use tantivy::schema::{
 };
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
-use super::text::{self, RULES};
+use super::text;
 
 const NAME_WEIGHT: f32 = 3.0;
 const DOC_WEIGHT: f32 = 1.2;
@@ -60,6 +60,8 @@ struct Fields {
     doc_words: Field,
     body_words: Field,
     path_words: Field,
+    /// Optional case-sensitive snippet trigrams; present only on a `tri`-capable schema.
+    tri: Option<Field>,
 }
 
 impl Fields {
@@ -95,6 +97,7 @@ impl Fields {
             doc_words: f("doc_words")?,
             body_words: f("body_words")?,
             path_words: f("path_words")?,
+            tri: schema.get_field("tri").ok(),
         })
     }
 }
@@ -131,7 +134,15 @@ fn name_words_terms() -> TextOptions {
     )
 }
 
-fn build_schema() -> Schema {
+fn trigram_terms() -> TextOptions {
+    TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer("raw")
+            .set_index_option(IndexRecordOption::Basic),
+    )
+}
+
+fn build_schema(trigrams: bool) -> Schema {
     let mut b = Schema::builder();
     let stored_string = || STRING | tantivy::schema::STORED;
     let stored_u64 = || NumericOptions::default().set_stored().set_fast();
@@ -168,6 +179,9 @@ fn build_schema() -> Schema {
     b.add_text_field("doc_words", words_terms());
     b.add_text_field("body_words", words_terms());
     b.add_text_field("path_words", words_terms());
+    if trigrams {
+        b.add_text_field("tri", trigram_terms());
+    }
     b.build()
 }
 
@@ -200,6 +214,8 @@ pub struct Engine {
     writer: IndexWriter,
     reader: IndexReader,
     f: Fields,
+    /// Rule marker matching this engine's schema capability.
+    rules: &'static str,
     /// A commit failed ambiguously or the reader could not be reloaded; reload or reopen before
     /// computing the next diff.
     unsettled: bool,
@@ -267,6 +283,10 @@ pub struct LiteralQuery {
     pub text: String,
     pub required: Vec<String>,
     pub boost: Vec<String>,
+    /// No bounded internal full word exists, so only a `tri`-capable schema can prefilter it.
+    pub trigrams_required: bool,
+    /// The whole raw query is one complete full word (used for actionable hints).
+    pub single_word: bool,
 }
 
 #[derive(Clone)]
@@ -409,28 +429,32 @@ impl Engine {
         // meta.json advanced. Those files are not referenced by the committed view; remove them
         // so a retry does not collide with stale names (e.g. `<segment>.<opstamp>.del`).
         clean_orphan_segment_files(root, &index);
+        let rules = text::rules(f.tri.is_some());
         let writer = new_writer(&index, limits)?;
         let reader = reader_for(&index)?;
         Ok(OpenExisting::Ready(Box::new(Engine {
             writer,
             reader,
             f,
+            rules,
             unsettled: false,
         })))
     }
 
     /// Creates a fresh index in an empty/nonexistent directory.
-    pub fn create_at(root: &Path, limits: WriterLimits) -> Result<Engine, String> {
+    pub fn create_at(root: &Path, limits: WriterLimits, trigrams: bool) -> Result<Engine, String> {
         recreate_dir(root)?;
-        let schema = build_schema();
+        let schema = build_schema(trigrams);
         let index = Index::create_in_dir(root, schema.clone()).map_err(|e| e.to_string())?;
         let f = Fields::new(&schema)?;
+        let rules = text::rules(trigrams);
         let writer = new_writer(&index, limits)?;
         let reader = reader_for(&index)?;
         Ok(Engine {
             writer,
             reader,
             f,
+            rules,
             unsettled: false,
         })
     }
@@ -444,6 +468,11 @@ impl Engine {
 
     pub fn is_unsettled(&self) -> bool {
         self.unsettled
+    }
+
+    /// Whether this writer's schema stores the optional `tri` field.
+    pub fn has_trigrams(&self) -> bool {
+        self.f.tri.is_some()
     }
 
     /// Current repo state read from the reader's committed view.
@@ -493,13 +522,13 @@ impl Engine {
         let current = self.state_now(url)?;
         let target_s = commit_id.to_string();
         if let Some(st) = &current {
-            if st.rules == RULES && st.commit == target_s {
+            if st.rules == self.rules && st.commit == target_s {
                 return Ok(false);
             }
         }
         let base = current
             .as_ref()
-            .filter(|st| st.rules == RULES)
+            .filter(|st| st.rules == self.rules)
             .and_then(|st| {
                 repo.rev_parse_single(st.commit.as_str())
                     .ok()?
@@ -604,6 +633,11 @@ impl Engine {
             doc.add_text(self.f.name_words, text::words_index_text(symbol));
         }
         doc.add_text(self.f.body_words, text::words_index_text(&seg.snippet));
+        if let Some(tri) = self.f.tri {
+            for gram in text::trigrams(&seg.snippet) {
+                doc.add_text(tri, &gram);
+            }
+        }
         doc.add_text(self.f.path_words, text::words_index_text(&seg.path));
         if let Some(owner) = &seg.owner {
             if !owner.is_empty() {
@@ -633,7 +667,7 @@ impl Engine {
         state.add_text(self.f.repo, url);
         state.add_text(self.f.file_key, repo_key(url));
         state.add_text(self.f.commit, commit_id.to_string());
-        state.add_text(self.f.rules, RULES);
+        state.add_text(self.f.rules, self.rules);
         state.add_text(self.f.stats, stats.json());
         self.writer
             .add_document(state)
@@ -919,6 +953,11 @@ fn commit_and_reload(
 }
 
 impl Snapshot {
+    /// Whether the serving schema stores the optional case-sensitive `tri` field.
+    pub fn has_trigrams(&self) -> bool {
+        self.f.tri.is_some()
+    }
+
     /// Every repo state marker in this reader view.
     pub fn repo_states(&self) -> Result<BTreeMap<String, RepoState>, String> {
         let q = TermQuery::new(
@@ -1142,7 +1181,22 @@ impl Snapshot {
         Some(Box::new(BooleanQuery::new(subs)))
     }
 
-    fn literal_query(&self, input: &QueryInput, q: &LiteralQuery) -> Option<Box<dyn Query>> {
+    fn literal_boost_clauses(&self, subs: &mut Vec<(Occur, Box<dyn Query>)>, q: &LiteralQuery) {
+        for term in &q.boost {
+            subs.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(self.f.tokens, term),
+                        IndexRecordOption::WithFreqsAndPositions,
+                    )),
+                    LITERAL_BOUNDARY_BOOST,
+                )),
+            ));
+        }
+    }
+
+    fn literal_word_query(&self, input: &QueryInput, q: &LiteralQuery) -> Option<Box<dyn Query>> {
         if q.required.is_empty() {
             return None;
         }
@@ -1156,28 +1210,64 @@ impl Snapshot {
                 )),
             ));
         }
-        // Boundary words only add score; ticket 11 can replace these prefilter conditions with
-        // character trigrams when available without changing candidate verification below.
-        for term in &q.boost {
+        self.literal_boost_clauses(&mut subs, q);
+        Some(Box::new(BooleanQuery::new(subs)))
+    }
+
+    /// Trigrams replace the word prefilter when the serving schema has `tri`: sample up to 16
+    /// query windows, then require the up-to-5 rarest terms from the same Searcher. Boundary
+    /// words remain optional score boosts only.
+    fn literal_trigram_query(
+        &self,
+        input: &QueryInput,
+        q: &LiteralQuery,
+    ) -> Result<Option<Box<dyn Query>>, String> {
+        let Some(tri) = self.f.tri else {
+            return Ok(None);
+        };
+        let windows = text::query_trigrams(&q.text);
+        if windows.is_empty() {
+            return Ok(None);
+        }
+        let mut ranked = Vec::with_capacity(windows.len());
+        for gram in windows {
+            let term = Term::from_field_text(tri, &gram);
+            let freq = self.searcher.doc_freq(&term).map_err(|e| e.to_string())?;
+            ranked.push((freq, gram));
+        }
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.truncate(5);
+        let mut subs = self.base_filter(input);
+        for (_, gram) in ranked {
             subs.push((
-                Occur::Should,
-                Box::new(BoostQuery::new(
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(self.f.tokens, term),
-                        IndexRecordOption::WithFreqsAndPositions,
-                    )),
-                    LITERAL_BOUNDARY_BOOST,
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(tri, &gram),
+                    IndexRecordOption::Basic,
                 )),
             ));
         }
-        Some(Box::new(BooleanQuery::new(subs)))
+        self.literal_boost_clauses(&mut subs, q);
+        Ok(Some(Box::new(BooleanQuery::new(subs))))
+    }
+
+    fn literal_query(
+        &self,
+        input: &QueryInput,
+        q: &LiteralQuery,
+    ) -> Result<Option<Box<dyn Query>>, String> {
+        if self.f.tri.is_some() && q.text.chars().count() >= 3 {
+            self.literal_trigram_query(input, q)
+        } else {
+            Ok(self.literal_word_query(input, q))
+        }
     }
 
     /// Fetches one extra candidate to detect truncation, verifies at most the base pool size
     /// against the exact case-sensitive query text, and reports whether an extra candidate
     /// existed. Shared by every literal prefilter (including future trigram support).
     fn search_literal(&self, input: &QueryInput, q: &LiteralQuery) -> Result<SearchResult, String> {
-        let Some(query) = self.literal_query(input, q) else {
+        let Some(query) = self.literal_query(input, q)? else {
             return Ok(SearchResult {
                 docs: Vec::new(),
                 glossary_only: false,

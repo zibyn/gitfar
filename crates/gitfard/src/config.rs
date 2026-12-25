@@ -54,6 +54,10 @@ pub struct SearchConfig {
     /// Pending per-repo index jobs before they coalesce into one full reconcile.
     #[serde(default = "default_queue_limit")]
     pub queue_limit: usize,
+    /// Optional case-sensitive character trigrams on segment text for `literal` queries.
+    /// Changing it triggers a side-by-side index rebuild.
+    #[serde(default)]
+    pub trigrams: bool,
 }
 
 impl Default for SearchConfig {
@@ -64,6 +68,7 @@ impl Default for SearchConfig {
             index_threads: default_index_threads(),
             writer_memory: default_writer_memory(),
             queue_limit: default_queue_limit(),
+            trigrams: false,
         }
     }
 }

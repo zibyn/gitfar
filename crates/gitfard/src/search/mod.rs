@@ -227,6 +227,7 @@ impl Search {
     /// `spawn_blocking` because it walks index directories and reads Git heads.
     pub fn status(&self, cache: &Arc<RepoCache>) -> SearchStatus {
         let cfg = cache.config();
+        let expected_rules = text::rules(cfg.search.trigrams);
         let enabled = cfg.search.is_enabled();
         let snap = self.snapshot();
         let (queue_depth, running) = {
@@ -268,7 +269,7 @@ impl Search {
                             }
                             let current = match states.get(url) {
                                 Some(st)
-                                    if st.rules == text::RULES
+                                    if st.rules == expected_rules
                                         && index::commit_readable(&path, &st.commit) =>
                                 {
                                     index::local_head(&path)
@@ -334,7 +335,7 @@ impl Search {
             lagging_repos,
             last_success_unix,
             publish_lag_seconds,
-            rules: text::RULES,
+            rules: expected_rules,
             generation,
             rollback_available,
             index_bytes,
@@ -495,6 +496,8 @@ async fn check_compat(cache: &Arc<RepoCache>, search: &Search) -> Compat {
     let cfg = cache.config();
     let limits = writer_limits(&cfg);
     let keep = enabled_keep(cache, &cfg);
+    let expected_rules = text::rules(cfg.search.trigrams);
+    let want_trigrams = cfg.search.trigrams;
     let search = search.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Compat, String> {
         let mut guard = search
@@ -509,9 +512,12 @@ async fn check_compat(cache: &Arc<RepoCache>, search: &Search) -> Compat {
             let states = engine.repo_states()?;
             if states
                 .iter()
-                .any(|(url, st)| keep.contains(url) && st.rules != text::RULES)
+                .any(|(url, st)| keep.contains(url) && st.rules != expected_rules)
             {
                 return Ok(Compat::NeedsRebuild("rules"));
+            }
+            if engine.has_trigrams() != want_trigrams {
+                return Ok(Compat::NeedsRebuild("schema"));
             }
             return Ok(Compat::Compatible);
         }
@@ -522,9 +528,12 @@ async fn check_compat(cache: &Arc<RepoCache>, search: &Search) -> Compat {
                 let states = engine.repo_states()?;
                 if states
                     .iter()
-                    .any(|(url, st)| keep.contains(url) && st.rules != text::RULES)
+                    .any(|(url, st)| keep.contains(url) && st.rules != expected_rules)
                 {
                     return Ok(Compat::NeedsRebuild("rules"));
+                }
+                if engine.has_trigrams() != want_trigrams {
+                    return Ok(Compat::NeedsRebuild("schema"));
                 }
                 search.publish(engine.snapshot());
                 *guard = Some(*engine);
@@ -933,8 +942,12 @@ async fn rebuild_inner(cache: &Arc<RepoCache>, search: &Search) -> Result<(), Re
         }
     }
     let create_dir = build_dir.clone();
+    let trigrams = cache.config().search.trigrams;
+    let build_rules = text::rules(trigrams);
     let engine =
-        match tokio::task::spawn_blocking(move || Engine::create_at(&create_dir, limits)).await {
+        match tokio::task::spawn_blocking(move || Engine::create_at(&create_dir, limits, trigrams))
+            .await
+        {
             Ok(Ok(engine)) => engine,
             Ok(Err(e)) => {
                 ops::discard_build(&build_dir);
@@ -957,6 +970,12 @@ async fn rebuild_inner(cache: &Arc<RepoCache>, search: &Search) -> Result<(), Re
             ops::discard_build(&build_dir);
             return Err(RebuildError::Other(
                 "search disabled during rebuild".to_owned(),
+            ));
+        }
+        if cfg.search.trigrams != trigrams {
+            ops::discard_build(&build_dir);
+            return Err(RebuildError::Other(
+                "trigram setting changed during rebuild".to_owned(),
             ));
         }
         let items = collect_ready_items(cache, &cfg).await;
@@ -1006,7 +1025,7 @@ async fn rebuild_inner(cache: &Arc<RepoCache>, search: &Search) -> Result<(), Re
                 let Some(st) = states.get(&item.url) else {
                     return Ok(Pass::Changed);
                 };
-                if st.rules != text::RULES
+                if st.rules != build_rules
                     || !same_commit(head, &st.commit)
                     || !index::commit_readable(&item.path, &st.commit)
                 {
@@ -1057,7 +1076,7 @@ async fn rebuild_inner(cache: &Arc<RepoCache>, search: &Search) -> Result<(), Re
         return Err(RebuildError::Paused);
     }
     drop(slot.lock().unwrap().take());
-    let switched = match ops::activate(&cache_dir, &build_dir, text::RULES) {
+    let switched = match ops::activate(&cache_dir, &build_dir, build_rules) {
         Ok(s) => s,
         Err(e) => {
             ops::discard_build(&build_dir);
@@ -1292,22 +1311,49 @@ fn auto_primary(query: &str) -> SearchMode {
     SearchMode::Words
 }
 
-fn literal_query(query: &str) -> Result<LiteralQuery, gitfar_proto::ErrorBody> {
-    let terms = text::literal_terms(query);
-    if terms.required.is_empty() {
-        let hint = if terms.single_word {
+fn literal_missing_hint(single_word: bool, configured: bool) -> &'static str {
+    match (single_word, configured) {
+        (true, true) => {
+            "literal mode needs trigrams (tri), but the active index was built without them; \
+             use mode=token for a complete word or single-repo grep -F"
+        }
+        (false, true) => {
+            "literal mode needs trigrams (tri), but the active index was built without them; \
+             use single-repo grep -F"
+        }
+        (true, false) => {
             "literal mode needs a word bounded inside the query; use mode=token for a complete \
              word, enable trigrams (tri), or use single-repo grep -F"
-        } else {
+        }
+        (false, false) => {
             "literal mode needs a full word bounded inside the query; enable trigrams (tri) or \
              use single-repo grep -F"
-        };
-        return Err(invalid(hint));
+        }
+    }
+}
+
+fn literal_too_short_hint(single_word: bool) -> &'static str {
+    if single_word {
+        "literal mode needs a word bounded inside the query, and trigrams need at least 3 \
+         characters; use mode=token for a complete word or use single-repo grep -F"
+    } else {
+        "literal mode needs a full word bounded inside the query, and trigrams need at least 3 \
+         characters; use single-repo grep -F"
+    }
+}
+
+fn literal_query(query: &str) -> Result<LiteralQuery, gitfar_proto::ErrorBody> {
+    let terms = text::literal_terms(query);
+    let trigrams_required = terms.required.is_empty();
+    if trigrams_required && query.chars().count() < 3 {
+        return Err(invalid(literal_too_short_hint(terms.single_word)));
     }
     Ok(LiteralQuery {
         text: query.to_owned(),
         required: terms.required,
         boost: terms.boost,
+        trigrams_required,
+        single_word: terms.single_word,
     })
 }
 
@@ -1412,6 +1458,11 @@ async fn run_inner(
             .collect(),
     };
     if targets.is_empty() {
+        let has_tri = cache
+            .search_index()
+            .snapshot()
+            .is_some_and(|s| s.has_trigrams());
+        check_literal_capability(&prepared, has_tri, cfg.search.trigrams)?;
         return Ok(RunOutcome {
             response: empty_response(route, SearchCoverage::Ready),
             literal_verified: 0,
@@ -1444,6 +1495,11 @@ async fn run_inner(
         }
     }
     if items.is_empty() {
+        let has_tri = cache
+            .search_index()
+            .snapshot()
+            .is_some_and(|s| s.has_trigrams());
+        check_literal_capability(&prepared, has_tri, cfg.search.trigrams)?;
         return Ok(RunOutcome {
             response: empty_response(route, SearchCoverage::NotReady),
             literal_verified: 0,
@@ -1451,19 +1507,36 @@ async fn run_inner(
     }
 
     let search = cache.search_index().clone();
+    let configured_trigrams = cfg.search.trigrams;
     let (response, literal_verified) = tokio::task::spawn_blocking(move || {
         let Some(snap) = search.snapshot() else {
+            check_literal_capability(&prepared, false, configured_trigrams)?;
             return Ok((empty_response(route, SearchCoverage::NotReady), 0));
         };
-        search_snapshot(&snap, &targets, &items, &prepared)
+        search_snapshot(&snap, &targets, &items, &prepared, configured_trigrams)
     })
     .await
-    .map_err(internal)?
-    .map_err(internal)?;
+    .map_err(internal)??;
     Ok(RunOutcome {
         response,
         literal_verified,
     })
+}
+
+fn check_literal_capability(
+    prepared: &Prepared,
+    has_trigrams: bool,
+    configured_trigrams: bool,
+) -> Result<(), gitfar_proto::ErrorBody> {
+    if let Some(q) = &prepared.literal_matcher {
+        if q.trigrams_required && !has_trigrams {
+            return Err(invalid(literal_missing_hint(
+                q.single_word,
+                configured_trigrams,
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn search_snapshot(
@@ -1471,15 +1544,18 @@ fn search_snapshot(
     targets: &[String],
     items: &[RepoItem],
     prepared: &Prepared,
-) -> Result<(SearchResponse, usize), String> {
+    configured_trigrams: bool,
+) -> Result<(SearchResponse, usize), gitfar_proto::ErrorBody> {
+    check_literal_capability(prepared, snap.has_trigrams(), configured_trigrams)?;
+    let serving_rules = text::rules(snap.has_trigrams());
     let mut usable: BTreeMap<String, String> = BTreeMap::new();
     let mut lagging = false;
     let mut definition_incomplete = false;
     for item in items {
-        let Some(st) = snap.state(&item.url)? else {
+        let Some(st) = snap.state(&item.url).map_err(internal)? else {
             continue;
         };
-        if st.rules != text::RULES || !index::commit_readable(&item.path, &st.commit) {
+        if st.rules != serving_rules || !index::commit_readable(&item.path, &st.commit) {
             continue;
         }
         if st.syntax_fallback_files() > 0 {
@@ -1522,7 +1598,9 @@ fn search_snapshot(
         match prepared.requested {
             SearchMode::Auto => {
                 if prepared.auto_primary == SearchMode::Words {
-                    let r = snap.search(&input(prepared.words_matcher.clone()))?;
+                    let r = snap
+                        .search(&input(prepared.words_matcher.clone()))
+                        .map_err(internal)?;
                     route = SearchMode::Words;
                     glossary_only = r.glossary_only;
                     docs = r.docs;
@@ -1532,9 +1610,11 @@ fn search_snapshot(
                     } else {
                         prepared.token_matcher.clone()
                     };
-                    let first = snap.search(&input(primary_matcher))?;
+                    let first = snap.search(&input(primary_matcher)).map_err(internal)?;
                     if first.docs.is_empty() {
-                        let second = snap.search(&input(prepared.words_matcher.clone()))?;
+                        let second = snap
+                            .search(&input(prepared.words_matcher.clone()))
+                            .map_err(internal)?;
                         warnings.push(SearchWarning::AutoFallback);
                         route = SearchMode::Words;
                         glossary_only = second.glossary_only;
@@ -1546,17 +1626,23 @@ fn search_snapshot(
                 }
             }
             SearchMode::Token => {
-                let r = snap.search(&input(prepared.token_matcher.clone()))?;
+                let r = snap
+                    .search(&input(prepared.token_matcher.clone()))
+                    .map_err(internal)?;
                 route = SearchMode::Token;
                 docs = r.docs;
             }
             SearchMode::Definition => {
-                let r = snap.search(&input(prepared.definition_matcher.clone()))?;
+                let r = snap
+                    .search(&input(prepared.definition_matcher.clone()))
+                    .map_err(internal)?;
                 route = SearchMode::Definition;
                 docs = r.docs;
             }
             SearchMode::Words => {
-                let r = snap.search(&input(prepared.words_matcher.clone()))?;
+                let r = snap
+                    .search(&input(prepared.words_matcher.clone()))
+                    .map_err(internal)?;
                 route = SearchMode::Words;
                 glossary_only = r.glossary_only;
                 docs = r.docs;
@@ -1565,8 +1651,10 @@ fn search_snapshot(
                 let q = prepared
                     .literal_matcher
                     .clone()
-                    .ok_or_else(|| "literal query missing".to_owned())?;
-                let r = snap.search(&input(QueryMatcher::Literal(q)))?;
+                    .ok_or_else(|| internal("literal query missing"))?;
+                let r = snap
+                    .search(&input(QueryMatcher::Literal(q)))
+                    .map_err(internal)?;
                 route = SearchMode::Literal;
                 docs = r.docs;
                 literal_truncated = r.literal_truncated;

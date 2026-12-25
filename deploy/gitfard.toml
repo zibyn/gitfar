@@ -42,6 +42,7 @@ repos = []
 index_threads = 1                # restart; Tantivy writer threads, bounded away from Tokio
 writer_memory = "50MB"           # restart; writer arena split across index_threads (>=15MB each)
 queue_limit = 256                # pending per-repo jobs before they coalesce into a full reconcile
+trigrams = false                 # optional case-sensitive `tri` field for literal partial identifiers; toggling rebuilds side by side
 
 # Optional business glossary for `words`/`auto` queries: primary code word -> aliases in a
 # question. Applied at query time, so changing aliases does not reindex repositories.

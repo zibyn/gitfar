@@ -27,7 +27,7 @@ cargo build --release -p gitfard -p gitfar   # 产物在 target/release/
 - `allowlist`：允许检索的规范 URL 前缀。不在其中的仓库一律 `not_found`。
 - `denylist`：在允许列表内排除的规范 URL 前缀，拒绝优先，命中同样返回 `not_found`。例如 `allowlist = ["github.com"]` 配 `denylist = ["github.com/huge-org"]`。
 - `cache_dir` **必须挂持久卷**。它可以重建，但要重新克隆所有仓库，很慢。同一缓存目录只能有一个 `gitfard` 进程（文件锁）。
-- 跨仓检索索引与裸克隆、临时目录分开：`cache_dir/search` 是指向 `cache_dir/search.generations/gen-*` 的符号链接，`cache_dir/search.manifest.json` 记录当前与前一代（保留的回退目录）。索引写入、构建中和保留的回退目录都计入 `disk_budget`、LRU 淘汰和 `disk_used_bytes`，只统计一次；低于 `disk_min_free` 时暂停索引写入与重建，已缓存数据仍可读。`[search]` 的 `index_threads`、`writer_memory`（每个线程至少 15MB）重启生效，`queue_limit` 可热加载；后台对账会把重复或超出上限的任务合并成整轮对账。
+- 跨仓检索索引与裸克隆、临时目录分开：`cache_dir/search` 是指向 `cache_dir/search.generations/gen-*` 的符号链接，`cache_dir/search.manifest.json` 记录当前与前一代（保留的回退目录）。索引写入、构建中和保留的回退目录都计入 `disk_budget`、LRU 淘汰和 `disk_used_bytes`，只统计一次；低于 `disk_min_free` 时暂停索引写入与重建，已缓存数据仍可读。`[search]` 的 `index_threads`、`writer_memory`（每个线程至少 15MB）重启生效，`queue_limit`、`trigrams` 可热加载；后台对账会把重复或超出上限的任务合并成整轮对账。`trigrams` 默认关闭；启用后在同一逻辑索引内为片段原文增加区分大小写的 `tri` 字段，让显式 `literal` 可以检索不足完整标识符的连续片段，代价是更大的索引；切换开关会触发旁路重建，旧目录在切换前继续按自身能力服务。
 - `admin_listen` 不鉴权，只能放在内网或只让 Prometheus 访问。镜像示例写 `0.0.0.0:9090` 是为了容器端口映射，裸机部署请用 `127.0.0.1:9090`。
 - `public_hosts`：MCP 客户端请求的 `Host` 头（走反向代理时是代理转发过来的 Host）。为空时 `/mcp` 只接受 loopback。
 - `allowed_origins`：带 scheme 的 Origin，例如 `https://gitfar.example.com`。不带 `Origin` 的请求（CLI、Claude Code）总是放行。
@@ -102,7 +102,7 @@ Kubernetes ingress 同理：TLS 在 ingress 终止，后端指向 8080；管理�
 kill -HUP "$(pidof gitfard)"     # 或 docker kill -s HUP gitfard
 ```
 
-重新加载允许列表、拒绝列表、仓库凭证、预热列表、客户端访问令牌、TTL、限速参数、磁盘预算、维护窗口、截止时间、`[search].repos`、`[search].glossary`、`[search].queue_limit`。监听地址、`cache_dir`、`scan_threads`、`blob_lru`、`public_hosts`、`allowed_origins`、`[search].index_threads`、`[search].writer_memory` 需要重启。新配置校验失败时保留旧配置，并记一条错误日志，所以每次 SIGHUP 后看一眼日志。每次成功 SIGHUP 都会排入一次搜索索引对账（也会清理移出清单的仓库）。
+重新加载允许列表、拒绝列表、仓库凭证、预热列表、客户端访问令牌、TTL、限速参数、磁盘预算、维护窗口、截止时间、`[search].repos`、`[search].glossary`、`[search].queue_limit`、`[search].trigrams`。监听地址、`cache_dir`、`scan_threads`、`blob_lru`、`public_hosts`、`allowed_origins`、`[search].index_threads`、`[search].writer_memory` 需要重启。新配置校验失败时保留旧配置，并记一条错误日志，所以每次 SIGHUP 后看一眼日志。每次成功 SIGHUP 都会排入一次搜索索引对账（也会清理移出清单的仓库）。
 
 仓库凭证轮换、移除转为匿名或最长匹配前缀变化后，受影响的仓库在服务新请求前会用新的访问方式重新验证一次，旧访问方式的成功记录不会沿用。凭证被上游拒绝时，已授权的仓库返回 `upstream_unavailable`，直到同一访问方式刷新成功；仅修改无关配置不会触发重新验证。拒绝列表、令牌范围和令牌吊销对热加载后的新请求立即生效，鉴权与配置授权始终先于缓存。
 
@@ -140,7 +140,7 @@ gitfard token new --id alice-laptop --scope github.com/acme --expires 2027-01-01
 1. `curl -s http://127.0.0.1:9090/status | jq .search` 看阶段、积压、最后成功发布与排除原因；`/metrics` 看标签化指标和告警。
 2. `paused` 且 `reason=low_disk`：检查缓存卷剩余空间与 `disk_min_free`。此时停止新的克隆、索引写入与重建，但已缓存搜索与单仓读取继续可用；调大卷或调低下限后下一次对账/预热自动恢复。
 3. `lagging`：结合日志里的 `search index update failed` / `rebuild failed` 与 `lagging_repos` 排查 Git 对象可读性、凭证和上游限速。重建失败保留原目录；修正后等待周期对账或 SIGHUP。
-4. 规则或 schema 变化：后台在 `search.generations/build-*` 构建新代际（`index_bytes.building`），校验标记、抽样补读和当前清单后原子切换；期间旧快照继续服务，切换后保留上一代（`rollback_available=true`）。
+4. 规则或 schema 变化（包括 `[search].trigrams` 开关）：后台在 `search.generations/build-*` 构建新代际（`index_bytes.building`），校验标记、抽样补读和当前清单后原子切换；期间旧快照继续服务并按自身索引能力选择预筛，不假定旧目录已有 `tri`，切换后保留上一代（`rollback_available=true`）。
 5. 回退：停进程，读取 `cache_dir/search.manifest.json` 的 `previous`，把 `cache_dir/search` 符号链接指向 `search.generations/<previous>`（或反过来切回原代际），再启动。回退仍按当前配置授权过滤：已撤权、移出 `search.repos`/允许列表或解析提交不可读的内容不会重现。关闭检索只需设 `[search].repos = []` 并 SIGHUP，`/v2/search_code` 返回 404，单仓原语不受影响。
 
 推荐告警规则在 `deploy/alerts.yml`（`promtool check rules deploy/alerts.yml`），覆盖 spec §6.5 及索引运维：`cache_full` 持续、host 冷却超过 30 分钟、预热列表超出磁盘预算、预热仓库连续 fetch 失败、克隆队列积压、空闲磁盘逼近硬下限、索引因低磁盘暂停、发布持续滞后、重建失败与后台队列积压。阈值按部署调整。

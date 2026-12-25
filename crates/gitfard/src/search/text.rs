@@ -11,6 +11,17 @@ pub const MAX_SEGMENT_LINES: usize = 80;
 pub const MAX_SEGMENT_CHARS: usize = 3200;
 /// Stored in every repo state document; a change forces whole-repo replacement.
 pub const RULES: &str = "words-v4";
+/// Rule marker for an index that also stores the optional `tri` field.
+pub const TRIGRAM_RULES: &str = "words-v4+tri";
+
+/// Rule identifier matching a schema's trigram capability.
+pub fn rules(trigrams: bool) -> &'static str {
+    if trigrams {
+        TRIGRAM_RULES
+    } else {
+        RULES
+    }
+}
 
 /// Anything that is not a plain identifier segment cannot name a definition owner.
 fn is_identifier(value: &str) -> bool {
@@ -309,6 +320,51 @@ pub fn tokens(text: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// At most this many query windows are sampled for the trigram prefilter.
+pub const QUERY_TRIGRAM_SAMPLE: usize = 16;
+
+/// Overlapping three-scalar-value windows of `text`, preserving case, punctuation, spaces and
+/// newlines in original order.
+fn char_windows(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < 3 {
+        return Vec::new();
+    }
+    chars.windows(3).map(|w| w.iter().collect()).collect()
+}
+
+/// Unique case-sensitive character trigrams of one indexed snippet.
+pub fn trigrams(text: &str) -> Vec<String> {
+    char_windows(text)
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Up to [`QUERY_TRIGRAM_SAMPLE`] evenly sampled windows of the query, deduplicated in sampled
+/// order. A query of exactly three scalar values yields its single window.
+pub fn query_trigrams(query: &str) -> Vec<String> {
+    let windows = char_windows(query);
+    let n = windows.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let picked: Vec<String> = if n <= QUERY_TRIGRAM_SAMPLE {
+        windows
+    } else {
+        let last = n - 1;
+        (0..QUERY_TRIGRAM_SAMPLE)
+            .map(|i| windows[i * last / (QUERY_TRIGRAM_SAMPLE - 1)].clone())
+            .collect()
+    };
+    let mut seen = BTreeSet::new();
+    picked
+        .into_iter()
+        .filter(|gram| seen.insert(gram.clone()))
+        .collect()
 }
 
 /// Full-word terms a `literal` query can safely use as its prefilter.
