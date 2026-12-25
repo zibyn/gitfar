@@ -36,6 +36,32 @@ pub fn open_index_writer(index: &tantivy::Index, memory: usize) -> tantivy::Inde
     }
 }
 
+/// Complete `gen-*` directories, ordered by generation number.
+pub fn complete_generations(cache_dir: &Path) -> Vec<String> {
+    let mut names: Vec<(u64, String)> = std::fs::read_dir(cache_dir.join("search.generations"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let n: u64 = name.strip_prefix("gen-")?.parse().ok()?;
+            (e.path().join("meta.json").is_file()).then_some((n, name))
+        })
+        .collect();
+    names.sort_by_key(|(n, _)| *n);
+    names.into_iter().map(|(_, name)| name).collect()
+}
+
+/// The generation directory name the active `search` link points at.
+pub fn link_generation(cache_dir: &Path) -> String {
+    std::fs::read_link(cache_dir.join("search"))
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// One `[[client_tokens]]` entry: the raw token is used by requests, the hash is configured.
 #[derive(Clone)]
 pub struct TokenSpec {

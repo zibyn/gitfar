@@ -24,7 +24,7 @@ use gitfar_proto::SearchRequest;
 use gitfard::config::ConfigHandle;
 use gitfard::http::TokenCtx;
 use serde_json::{json, Value};
-use support::{ConfigSpec, Fixture, TokenSpec, GOOD_TOKEN, SCOPED_TOKEN};
+use support::{complete_generations, ConfigSpec, Fixture, TokenSpec, GOOD_TOKEN, SCOPED_TOKEN};
 
 const ALPHA: &str = "example.com/acme/alpha";
 const BETA: &str = "example.com/acme/beta";
@@ -33,21 +33,6 @@ const SCOPED_ID: &str = "scoped";
 const SYNTH_HOST: &str = "example.com/synth";
 const HIDDEN: &str = "example.com/other/hidden-distractor";
 const SYNTH_SEED: u64 = 0x5EED_1234_5678_9ABC;
-
-fn complete_generations(cache_dir: &Path) -> Vec<String> {
-    let mut names: Vec<(u64, String)> = std::fs::read_dir(cache_dir.join("search.generations"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let n: u64 = name.strip_prefix("gen-")?.parse().ok()?;
-            (e.path().join("meta.json").is_file()).then_some((n, name))
-        })
-        .collect();
-    names.sort_by_key(|(n, _)| *n);
-    names.into_iter().map(|(_, name)| name).collect()
-}
 
 // ---------------------------------------------------------------------------
 // Common query, outcome and metric model
@@ -2391,7 +2376,6 @@ async fn two_repo_verification() {
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(format!("search.generations/{previous_generation}"), &link)
                 .unwrap();
-            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
         })
         .await;
     fx.cache.refresh(ALPHA, None).await;

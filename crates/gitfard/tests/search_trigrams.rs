@@ -4,7 +4,7 @@
 mod support;
 
 use serde_json::{json, Value};
-use support::{ConfigSpec, Fixture, GOOD_TOKEN};
+use support::{complete_generations, link_generation, ConfigSpec, Fixture, GOOD_TOKEN};
 
 const REPO: &str = "example.com/acme/trigram-partial";
 
@@ -15,30 +15,6 @@ fn hit_paths(r: &Value) -> Vec<&str> {
         .iter()
         .map(|h| h["path"].as_str().unwrap())
         .collect()
-}
-
-fn complete_generations(cache_dir: &std::path::Path) -> Vec<String> {
-    let mut names: Vec<(u64, String)> = std::fs::read_dir(cache_dir.join("search.generations"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let n: u64 = name.strip_prefix("gen-")?.parse().ok()?;
-            (e.path().join("meta.json").is_file()).then_some((n, name))
-        })
-        .collect();
-    names.sort_by_key(|(n, _)| *n);
-    names.into_iter().map(|(_, name)| name).collect()
-}
-
-fn link_generation(cache_dir: &std::path::Path) -> String {
-    std::fs::read_link(cache_dir.join("search"))
-        .unwrap()
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned()
 }
 
 fn trigram_fixture(repo: &str, files: &[(&str, &[u8])]) -> Fixture {
@@ -357,7 +333,6 @@ async fn switch_serves_only_ready_schema() {
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(format!("search.generations/{previous_generation}"), &link)
                 .unwrap();
-            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
         })
         .await;
     fx.cache.refresh(SWITCH_REPO, None).await;

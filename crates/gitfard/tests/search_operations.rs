@@ -5,7 +5,9 @@ mod support;
 
 use std::path::Path;
 
-use support::{ConfigSpec, Fixture, GOOD_TOKEN, SCOPED_TOKEN};
+use support::{
+    complete_generations, link_generation, ConfigSpec, Fixture, GOOD_TOKEN, SCOPED_TOKEN,
+};
 
 const ALPHA: &str = "example.com/acme/alpha";
 const BETA: &str = "example.com/acme/beta";
@@ -190,31 +192,6 @@ fn generation_entries(cache_dir: &Path) -> Vec<String> {
     names
 }
 
-/// Complete `gen-*` directories, ordered by generation number.
-fn complete_generations(cache_dir: &Path) -> Vec<String> {
-    let mut names: Vec<(u64, String)> = std::fs::read_dir(cache_dir.join("search.generations"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let n: u64 = name.strip_prefix("gen-")?.parse().ok()?;
-            (e.path().join("meta.json").is_file()).then_some((n, name))
-        })
-        .collect();
-    names.sort_by_key(|(n, _)| *n);
-    names.into_iter().map(|(_, name)| name).collect()
-}
-
-fn link_generation(cache_dir: &Path) -> String {
-    std::fs::read_link(cache_dir.join("search"))
-        .unwrap()
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned()
-}
-
 fn assert_no_manifest(cache_dir: &Path) {
     assert!(
         !cache_dir.join("search.manifest.json").exists(),
@@ -247,7 +224,6 @@ async fn restart_recovery_picks_highest_generation_numerically() {
             std::fs::create_dir_all(gens.join("gen-8")).unwrap();
             std::fs::create_dir_all(gens.join("build-11")).unwrap();
             std::fs::remove_file(cache_dir.join("search")).unwrap();
-            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
         })
         .await;
 
@@ -283,7 +259,6 @@ async fn restart_recovery_picks_highest_generation_numerically() {
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink("search.generations/gen-404", &link).unwrap();
             std::fs::create_dir_all(cache_dir.join("search.generations/build-12")).unwrap();
-            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
         })
         .await;
     let status = search_status(&fx).await;
@@ -312,7 +287,6 @@ async fn recover_uses_valid_link_and_retains_highest_other_generation() {
             copy_dir(&source, &gens.join("gen-4"));
             copy_dir(&source, &gens.join("gen-5"));
             std::fs::create_dir_all(gens.join("build-6")).unwrap();
-            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
         })
         .await;
 
@@ -356,7 +330,6 @@ async fn recover_cleans_remnants_without_complete_generation() {
             let link = cache_dir.join("search");
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink("search.generations/gen-404", &link).unwrap();
-            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
         })
         .await;
 
@@ -759,7 +732,6 @@ async fn rollback_obeys_current_scope() {
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(format!("search.generations/{previous_generation}"), &link)
                 .unwrap();
-            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
         })
         .await;
 
@@ -1388,9 +1360,8 @@ async fn index_usage_and_rollback_derive_from_link_and_directories() {
     fx.cache.schedule_search_reconcile();
     fx.cache.search_index().wait_idle().await;
 
-    // Drop any legacy manifest so only the active link and generation directories remain; status
-    // and rollback availability must still come from the filesystem.
-    let _ = std::fs::remove_file(fx.cache_dir.join("search.manifest.json"));
+    // Only the active link and generation directories remain; status and rollback availability
+    // must still come from the filesystem.
     let current = link_generation(&fx.cache_dir);
     let filesystem_generations = complete_generations(&fx.cache_dir);
     assert_eq!(filesystem_generations.len(), 2);
