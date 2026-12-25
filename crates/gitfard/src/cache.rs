@@ -198,16 +198,15 @@ impl RepoCache {
         crate::search::reconcile(self).await;
     }
 
-    /// Schedules a local-only search index reconciliation when search is enabled. Safe to call
-    /// from sync or async contexts: without a runtime or with `[search].repos` empty it is a no-op.
+    /// Schedules a local-only search index reconciliation. Safe to call from sync or async
+    /// contexts: without a runtime it is a no-op.
     pub fn schedule_search_reconcile(self: &Arc<Self>) {
-        if !self.config().search.is_enabled() {
-            return;
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let this = self.clone();
-            handle.spawn(async move { crate::search::reconcile(&this).await });
-        }
+        crate::search::schedule_full(self);
+    }
+
+    /// Queues one canonical URL for the background search writer (update or removal).
+    pub fn schedule_search_repo(self: &Arc<Self>, url: &str) {
+        crate::search::schedule_repo(self, url);
     }
 
     /// Clone from `<base><规范 URL>.git` using the `git` executable at `git` (tests: `file://` fixtures).
@@ -530,7 +529,7 @@ impl RepoCache {
             }
         });
         if res.is_ok() {
-            self.schedule_search_reconcile();
+            self.schedule_search_repo(url);
         }
     }
 
@@ -668,8 +667,10 @@ impl RepoCache {
                     st.running -= 1;
                     this.pump(&mut st);
                 }
+                if res.is_ok() {
+                    this.schedule_search_repo(&job.url);
+                }
                 job.done.send_replace(Some(res));
-                this.schedule_search_reconcile();
                 this.evict().await;
             });
         }
@@ -840,7 +841,7 @@ impl RepoCache {
     }
 
     /// LRU 淘汰 of whole repos until `repos/` + in-progress clones fit `disk_budget`. 预热列表 repos stay.
-    async fn evict(&self) {
+    async fn evict(self: &Arc<Self>) {
         let cfg = self.config();
         let _one = self.evicting.lock().await;
         let mut repos: Vec<_> = self
@@ -873,7 +874,7 @@ impl RepoCache {
     }
 
     /// Full gc of due repos and removal of repos no longer authorized (spec §4.5 维护).
-    async fn maintain(&self, cfg: &Config) {
+    async fn maintain(self: &Arc<Self>, cfg: &Config) {
         for url in self.repos() {
             if authorize(cfg, None, &url).is_err() {
                 tracing::info!(url, "removing repo no longer authorized");
@@ -911,7 +912,7 @@ impl RepoCache {
     }
 
     /// Deletes a cached repo under its write lock, dropping its lock entry if no one else holds it.
-    async fn remove(&self, url: &str) {
+    async fn remove(self: &Arc<Self>, url: &str) {
         let lock = self.lock(url);
         let w = lock.write().await;
         // Renamed out of `repos/` first, so a half-deleted repo never looks cached.
@@ -928,6 +929,8 @@ impl RepoCache {
         if Arc::strong_count(&lock) == 2 {
             locks.remove(url);
         }
+        drop(locks);
+        self.schedule_search_repo(url);
     }
 }
 

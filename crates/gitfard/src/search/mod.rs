@@ -6,8 +6,12 @@ mod text;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+use arc_swap::ArcSwapOption;
+use tokio::sync::watch;
 
 use gitfar_proto::{
     SearchCoverage, SearchDiagnostics, SearchHit, SearchMode, SearchPrefer, SearchRequest,
@@ -27,7 +31,7 @@ pub fn index_root(cache_dir: &Path) -> PathBuf {
     cache_dir.join("search")
 }
 
-/// Lazily created global writer/reader slot shared by every search and reconcile.
+/// Single background writer and immutable read snapshots shared by search and reconcile.
 #[derive(Clone)]
 pub struct Search {
     inner: Arc<SearchInner>,
@@ -36,14 +40,35 @@ pub struct Search {
 struct SearchInner {
     root: PathBuf,
     engine: index::Shared,
+    snapshot: ArcSwapOption<Snapshot>,
+    queue: Mutex<Queue>,
+    idle: watch::Sender<bool>,
+    was_enabled: AtomicBool,
+}
+
+#[derive(Default)]
+struct Queue {
+    full: bool,
+    pending: BTreeSet<String>,
+    running: bool,
+}
+
+enum Work {
+    Full,
+    Repo(String),
 }
 
 impl Search {
     pub fn new(root: PathBuf) -> Search {
+        let (idle, _) = watch::channel(true);
         Search {
             inner: Arc::new(SearchInner {
                 root,
                 engine: index::Shared::default(),
+                snapshot: ArcSwapOption::empty(),
+                queue: Mutex::new(Queue::default()),
+                idle,
+                was_enabled: AtomicBool::new(false),
             }),
         }
     }
@@ -51,17 +76,105 @@ impl Search {
     pub fn root(&self) -> &Path {
         &self.inner.root
     }
+
+    fn snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.inner.snapshot.load_full()
+    }
+
+    fn publish(&self, snapshot: Snapshot) {
+        self.inner.snapshot.store(Some(Arc::new(snapshot)));
+    }
+
+    /// Waits until the single background writer has no queued or running work (tests/fixtures).
+    pub async fn wait_idle(&self) {
+        let mut rx = self.inner.idle.subscribe();
+        let _ = rx.wait_for(|idle| *idle).await;
+    }
+
+    fn enqueue_full(&self) -> bool {
+        let mut q = self.inner.queue.lock().unwrap();
+        q.full = true;
+        if q.running {
+            return false;
+        }
+        q.running = true;
+        self.inner.idle.send_replace(false);
+        true
+    }
+
+    fn enqueue_repo(&self, url: String) -> bool {
+        let mut q = self.inner.queue.lock().unwrap();
+        q.pending.insert(url);
+        if q.running {
+            return false;
+        }
+        q.running = true;
+        self.inner.idle.send_replace(false);
+        true
+    }
 }
 
-struct SyncItem {
+fn spawn_worker_if_needed(cache: &Arc<RepoCache>, enqueue: impl FnOnce(&Search) -> bool) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let search = cache.search_index();
+    if enqueue(search) {
+        handle.spawn(worker(cache.clone(), search.clone()));
+    }
+}
+
+fn note_enabled(cache: &Arc<RepoCache>) {
+    if cache.config().search.is_enabled() {
+        cache
+            .search_index()
+            .inner
+            .was_enabled
+            .store(true, Ordering::Relaxed);
+    }
+}
+
+/// Queues a reconciliation of every enabled, ready repository plus stale cleanup.
+pub(crate) fn schedule_full(cache: &Arc<RepoCache>) {
+    note_enabled(cache);
+    spawn_worker_if_needed(cache, |search| search.enqueue_full());
+}
+
+/// Queues work for one canonical URL (update when ready, removal when gone/disabled).
+pub(crate) fn schedule_repo(cache: &Arc<RepoCache>, url: &str) {
+    note_enabled(cache);
+    let url = url.to_owned();
+    spawn_worker_if_needed(cache, |search| search.enqueue_repo(url));
+}
+
+async fn worker(cache: Arc<RepoCache>, search: Search) {
+    loop {
+        let work = {
+            let mut q = search.inner.queue.lock().unwrap();
+            if q.full {
+                q.full = false;
+                q.pending.clear();
+                Some(Work::Full)
+            } else if let Some(url) = q.pending.pop_first() {
+                Some(Work::Repo(url))
+            } else {
+                q.running = false;
+                search.inner.idle.send_replace(true);
+                return;
+            }
+        };
+        match work {
+            Some(Work::Full) => reconcile_all(&cache).await,
+            Some(Work::Repo(url)) => reconcile_repo(&cache, &url).await,
+            None => return,
+        }
+    }
+}
+
+struct RepoItem {
     url: String,
     path: PathBuf,
     _guard: OwnedRwLockReadGuard<()>,
-}
-
-struct SyncStatus {
-    head: Option<String>,
-    synced: bool,
 }
 
 /// Canonical repos configured for search that are also in `warm_list` and authorized by config.
@@ -80,16 +193,27 @@ pub fn enabled_repos(cfg: &Config) -> BTreeSet<String> {
 
 /// Background/periodic reconciliation: index locally ready enabled repos without any network.
 pub async fn reconcile(cache: &Arc<RepoCache>) {
+    spawn_worker_if_needed(cache, |search| search.enqueue_full());
+    cache.search_index().wait_idle().await;
+}
+
+async fn reconcile_all(cache: &Arc<RepoCache>) {
     let cfg = cache.config();
+    let search = cache.search_index().clone();
     if !cfg.search.is_enabled() {
+        cleanup_disabled(cache).await;
         return;
     }
+    search.inner.was_enabled.store(true, Ordering::Relaxed);
     let enabled = enabled_repos(&cfg);
-    if enabled.is_empty() {
-        return;
-    }
+    let mut keep = BTreeSet::new();
     let mut items = Vec::new();
     for url in enabled {
+        let path = cache.path(&url);
+        if !path.exists() {
+            continue;
+        }
+        keep.insert(url.clone());
         let Ok(cred) = authorize(&cfg, None, &url) else {
             continue;
         };
@@ -97,68 +221,159 @@ pub async fn reconcile(cache: &Arc<RepoCache>) {
             continue;
         }
         let guard = cache.lock(&url).read_owned().await;
-        let path = cache.path(&url);
         if path.exists() {
-            items.push(SyncItem {
+            items.push(RepoItem {
                 url,
                 path,
                 _guard: guard,
             });
         }
     }
-    if items.is_empty() {
+    let indexed = list_indexed(&search).await;
+    for url in indexed {
+        if !keep.contains(&url) {
+            delete_index_repo(&search, &url).await;
+        }
+    }
+    for item in items {
+        update_item(&search, item).await;
+    }
+}
+
+async fn reconcile_repo(cache: &Arc<RepoCache>, url: &str) {
+    let cfg = cache.config();
+    let search = cache.search_index().clone();
+    if !cfg.search.is_enabled() {
+        cleanup_disabled(cache).await;
         return;
     }
+    search.inner.was_enabled.store(true, Ordering::Relaxed);
+    let enabled = enabled_repos(&cfg);
+    let path = cache.path(url);
+    if !enabled.contains(url) || !path.exists() {
+        delete_index_repo(&search, url).await;
+        return;
+    }
+    let Ok(cred) = authorize(&cfg, None, url) else {
+        return;
+    };
+    if cache.readiness(url, cred) != Readiness::Ready {
+        return;
+    }
+    let guard = cache.lock(url).read_owned().await;
+    if !path.exists() {
+        drop(guard);
+        delete_index_repo(&search, url).await;
+        return;
+    }
+    update_item(
+        &search,
+        RepoItem {
+            url: url.to_owned(),
+            path,
+            _guard: guard,
+        },
+    )
+    .await;
+}
+
+async fn cleanup_disabled(cache: &Arc<RepoCache>) {
     let search = cache.search_index().clone();
+    if !search.inner.was_enabled.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let indexed = list_indexed(&search).await;
+    for url in indexed {
+        delete_index_repo(&search, &url).await;
+    }
+}
+
+/// Runs writer work on the single engine slot, first recovering an unsettled writer by reloading
+/// its reader or reopening the persisted index, and publishes the resulting snapshot on success.
+fn run_engine<T>(
+    search: &Search,
+    f: impl FnOnce(&mut Engine, &Search) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut guard = search
+        .inner
+        .engine
+        .lock()
+        .map_err(|_| "search engine lock poisoned".to_owned())?;
+    if guard.as_ref().is_some_and(|engine| engine.is_unsettled()) {
+        // The last commit or reload outcome is unclear: reopen to verify the persisted marker
+        // before computing the next diff, keeping the old read snapshot until this succeeds.
+        *guard = None;
+    }
+    if guard.is_none() {
+        let engine = Engine::open_or_create(search.root())?;
+        search.publish(engine.snapshot());
+        *guard = Some(engine);
+    }
+    let engine = guard.as_mut().unwrap();
+    let out = f(engine, search);
+    if out.is_ok() {
+        search.publish(engine.snapshot());
+    }
+    out
+}
+
+async fn list_indexed(search: &Search) -> Vec<String> {
+    if !search.root().join("meta.json").exists() {
+        return Vec::new();
+    }
+    let search = search.clone();
     let res = tokio::task::spawn_blocking(move || {
-        index::with_engine(&search.inner.engine, &search.inner.root, |engine| {
-            sync_repos(engine, items);
+        run_engine(&search, |engine, _| engine.indexed_repos())
+    })
+    .await;
+    match res {
+        Ok(Ok(urls)) => urls,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "search index listing failed");
+            Vec::new()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "search index listing task failed");
+            Vec::new()
+        }
+    }
+}
+
+async fn delete_index_repo(search: &Search, url: &str) {
+    if !search.root().join("meta.json").exists() {
+        return;
+    }
+    let search = search.clone();
+    let target = url.to_owned();
+    let res = tokio::task::spawn_blocking(move || {
+        run_engine(&search, |engine, _| engine.delete_repo(&target))
+    })
+    .await;
+    match res {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(url, error = %e, "search index removal failed"),
+        Err(e) => tracing::warn!(url, error = %e, "search index removal task failed"),
+    }
+}
+
+async fn update_item(search: &Search, item: RepoItem) {
+    let url = item.url.clone();
+    let search = search.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = item._guard;
+        run_engine(&search, |engine, _| {
+            let head =
+                index::local_head(&item.path).map_err(|e| format!("resolve local HEAD: {e}"))?;
+            let _ = engine.update_repo(&item.url, &item.path, head)?;
             Ok(())
         })
     })
     .await;
-    if let Err(e) = res {
-        tracing::warn!(error = %e, "search reconcile task failed");
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(url = %url, error = %e, "search index update failed"),
+        Err(e) => tracing::warn!(url = %url, error = %e, "search index update task failed"),
     }
-}
-
-fn sync_repos(engine: &mut Engine, items: Vec<SyncItem>) -> BTreeMap<String, SyncStatus> {
-    let mut out = BTreeMap::new();
-    for item in items {
-        let status = match index::local_head(&item.path) {
-            Ok(head) => {
-                let head_s = head.to_string();
-                let current = engine.state_now(&item.url).ok().flatten();
-                let matches = current
-                    .as_ref()
-                    .is_some_and(|st| st.rules == text::RULES && st.commit == head_s);
-                let synced = if matches {
-                    true
-                } else {
-                    match engine.replace_repo(&item.url, &item.path, head) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "search index update failed");
-                            false
-                        }
-                    }
-                };
-                SyncStatus {
-                    head: Some(head_s),
-                    synced,
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "search could not resolve local HEAD");
-                SyncStatus {
-                    head: None,
-                    synced: false,
-                }
-            }
-        };
-        out.insert(item.url, status);
-    }
-    out
 }
 
 /// Shared server-side entry point for HTTP `POST /v2/search_code` (and later MCP/CLI).
@@ -322,45 +537,41 @@ async fn run_inner(
         return Ok(empty_response(route, SearchCoverage::Ready));
     }
 
-    let mut ready_urls = BTreeSet::new();
-    let mut sync_items = Vec::new();
+    let explicit = req.repos.is_some();
+    let mut items = Vec::new();
     for url in &targets {
         let cred = authorize(&cfg, scope, url).ok().flatten();
-        if cache.readiness(url, cred) != Readiness::Ready {
-            continue;
-        }
-        let guard = cache.lock(url).read_owned().await;
-        let path = cache.path(url);
-        if path.exists() {
-            ready_urls.insert(url.clone());
-            sync_items.push(SyncItem {
-                url: url.clone(),
-                path,
-                _guard: guard,
-            });
+        match cache.readiness(url, cred) {
+            Readiness::Ready => {
+                let guard = cache.lock(url).read_owned().await;
+                let path = cache.path(url);
+                if path.exists() {
+                    items.push(RepoItem {
+                        url: url.clone(),
+                        path,
+                        _guard: guard,
+                    });
+                }
+            }
+            Readiness::Invalid if explicit => {
+                return Err(gitfar_proto::ErrorBody::new(
+                    gitfar_proto::ErrorCode::UpstreamUnavailable,
+                    format!("upstream rejected the credential for {url}"),
+                ));
+            }
+            _ => {}
         }
     }
-    if sync_items.is_empty() {
+    if items.is_empty() {
         return Ok(empty_response(route, SearchCoverage::NotReady));
     }
 
-    let target_paths: BTreeMap<String, PathBuf> =
-        targets.iter().map(|u| (u.clone(), cache.path(u))).collect();
     let search = cache.search_index().clone();
     let out = tokio::task::spawn_blocking(move || {
-        index::with_engine(&search.inner.engine, &search.inner.root, |engine| {
-            let statuses = sync_repos(engine, sync_items);
-            let snap = engine.snapshot();
-            search_snapshot(
-                &snap,
-                &targets,
-                &ready_urls,
-                &statuses,
-                &target_paths,
-                &prepared,
-                route,
-            )
-        })
+        let Some(snap) = search.snapshot() else {
+            return Ok(empty_response(route, SearchCoverage::NotReady));
+        };
+        search_snapshot(&snap, &targets, &items, &prepared, route)
     })
     .await
     .map_err(internal)?
@@ -371,32 +582,30 @@ async fn run_inner(
 fn search_snapshot(
     snap: &Snapshot,
     targets: &[String],
-    ready_urls: &BTreeSet<String>,
-    statuses: &BTreeMap<String, SyncStatus>,
-    target_paths: &BTreeMap<String, PathBuf>,
+    items: &[RepoItem],
     prepared: &Prepared,
     route: SearchMode,
 ) -> Result<SearchResponse, String> {
     let mut usable: BTreeMap<String, String> = BTreeMap::new();
     let mut lagging = false;
-    for url in targets {
-        if !ready_urls.contains(url) {
-            continue;
-        }
-        let Some(path) = target_paths.get(url) else {
+    for item in items {
+        let Some(st) = snap.state(&item.url)? else {
             continue;
         };
-        if let Some(st) = snap.state(url)? {
-            if st.rules == text::RULES && index::commit_readable(path, &st.commit) {
-                let current = statuses
-                    .get(url)
-                    .is_some_and(|s| s.synced && s.head.as_deref() == Some(st.commit.as_str()));
-                if !current {
-                    lagging = true;
-                }
-                usable.insert(url.clone(), st.commit);
-            }
+        if st.rules != text::RULES || !index::commit_readable(&item.path, &st.commit) {
+            continue;
         }
+        let current = match index::local_head(&item.path) {
+            Ok(head) => {
+                let head = head.to_string();
+                head == st.commit
+            }
+            Err(_) => false,
+        };
+        if !current {
+            lagging = true;
+        }
+        usable.insert(item.url.clone(), st.commit);
     }
     let coverage = if usable.is_empty() {
         SearchCoverage::NotReady

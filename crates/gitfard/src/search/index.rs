@@ -1,13 +1,13 @@
-//! Embedded Tantivy index: one writer, manual reader reload, whole-repo replacement and
-//! pre-truncation repo/lang/path filtering.
+//! Embedded Tantivy index: one writer, manual reader reload, whole-repo replacement, incremental
+//! file updates and pre-truncation repo/lang/path filtering.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
 use gix::ObjectId;
-use tantivy::collector::TopDocs;
+use tantivy::collector::{DocSetCollector, TopDocs};
 use tantivy::query::{BooleanQuery, Occur, Query, TermQuery, TermSetQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, TextFieldIndexing,
@@ -36,6 +36,7 @@ struct Fields {
     commit: Field,
     rules: Field,
     stats: Field,
+    file_key: Field,
 }
 
 impl Fields {
@@ -61,6 +62,7 @@ impl Fields {
             commit: f("commit")?,
             rules: f("rules")?,
             stats: f("stats")?,
+            file_key: f("file_key")?,
         })
     }
 }
@@ -95,13 +97,29 @@ fn build_schema() -> Schema {
     b.add_text_field("commit", stored_string());
     b.add_text_field("rules", stored_string());
     b.add_text_field("stats", stored_text());
+    // Unambiguous key for one chunk file (`file:<url-len>:<url>:<path>`), and the single repo
+    // state marker (`state:<url-len>:<url>`).
+    b.add_text_field("file_key", STRING);
     b.build()
+}
+
+/// Unambiguous key combining canonical URL and repository-relative path.
+fn file_key(url: &str, path: &str) -> String {
+    format!("file:{}:{url}:{path}", url.len())
+}
+
+/// Unique key of the per-repo state marker.
+fn repo_key(url: &str) -> String {
+    format!("state:{}:{url}", url.len())
 }
 
 pub struct Engine {
     writer: IndexWriter,
     reader: IndexReader,
     f: Fields,
+    /// A commit failed ambiguously or the reader could not be reloaded; reload or reopen before
+    /// computing the next diff.
+    unsettled: bool,
 }
 
 #[derive(Clone)]
@@ -113,6 +131,7 @@ pub struct Snapshot {
 pub struct RepoState {
     pub commit: String,
     pub rules: String,
+    pub stats: Stats,
 }
 
 pub struct QueryInput {
@@ -136,28 +155,78 @@ pub struct HitDoc {
     pub score: f32,
 }
 
-#[derive(Default)]
-struct Stats {
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Stats {
+    #[serde(default)]
     files: u64,
+    #[serde(default)]
     segments: u64,
+    #[serde(default)]
     bytes: u64,
-    skipped: BTreeMap<&'static str, u64>,
+    #[serde(default)]
+    skipped: BTreeMap<String, u64>,
 }
 
 impl Stats {
-    fn skip(&mut self, reason: &'static str) {
-        *self.skipped.entry(reason).or_default() += 1;
+    fn skip(&mut self, reason: &str) {
+        *self.skipped.entry(reason.to_owned()).or_default() += 1;
+    }
+
+    fn unskip(&mut self, reason: &str) {
+        let Some(n) = self.skipped.get_mut(reason) else {
+            return;
+        };
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.skipped.remove(reason);
+        }
+    }
+
+    fn unskip_many(&mut self, reason: &str, count: u64) {
+        let Some(n) = self.skipped.get_mut(reason) else {
+            return;
+        };
+        *n = n.saturating_sub(count);
+        if *n == 0 {
+            self.skipped.remove(reason);
+        }
+    }
+
+    fn add_file(&mut self, bytes: usize, segments: usize) {
+        self.files += 1;
+        self.bytes += bytes as u64;
+        self.segments += segments as u64;
+    }
+
+    fn remove_file(&mut self, bytes: usize, segments: usize) {
+        self.files = self.files.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(bytes as u64);
+        self.segments = self.segments.saturating_sub(segments as u64);
     }
 
     fn json(&self) -> String {
-        serde_json::json!({
-            "files": self.files,
-            "segments": self.segments,
-            "bytes": self.bytes,
-            "skipped": self.skipped,
-        })
-        .to_string()
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned())
     }
+}
+
+#[derive(Clone, Copy)]
+struct FileEntry {
+    oid: ObjectId,
+    mode: gix::objs::tree::EntryMode,
+}
+
+#[derive(Default)]
+struct TreeFiles {
+    files: BTreeMap<String, FileEntry>,
+    unreadable_paths: u64,
+}
+
+struct Planned {
+    /// Whole-repo term deletion (baseline missing or rules changed) instead of keyed file deletion.
+    full: bool,
+    delete_keys: Vec<String>,
+    segments: Vec<text::Segment>,
+    stats: Stats,
 }
 
 impl Engine {
@@ -179,7 +248,12 @@ impl Engine {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()
             .map_err(|e| format!("search reader: {e}"))?;
-        Ok(Engine { writer, reader, f })
+        Ok(Engine {
+            writer,
+            reader,
+            f,
+            unsettled: false,
+        })
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -189,106 +263,361 @@ impl Engine {
         }
     }
 
+    pub fn is_unsettled(&self) -> bool {
+        self.unsettled
+    }
+
     /// Current repo state read from the reader's committed view.
     pub fn state_now(&self, repo: &str) -> Result<Option<RepoState>, String> {
         self.snapshot().state(repo)
     }
 
-    /// Replaces every chunk and the state marker of `url` from one pinned commit, then commits
-    /// and explicitly reloads before the new view becomes searchable.
+    /// Canonical URLs that currently have a repo state marker in the committed view.
+    pub fn indexed_repos(&self) -> Result<Vec<String>, String> {
+        let snap = self.snapshot();
+        let q = TermQuery::new(
+            Term::from_field_text(self.f.kind, "state"),
+            IndexRecordOption::Basic,
+        );
+        let docs = snap
+            .searcher
+            .search(&q, &DocSetCollector)
+            .map_err(|e| e.to_string())?;
+        let mut out = BTreeSet::new();
+        for addr in docs {
+            let doc: TantivyDocument = snap.searcher.doc(addr).map_err(|e| e.to_string())?;
+            if let Some(repo) = text_of(&doc, self.f.repo) {
+                out.insert(repo);
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Replaces every chunk and the state marker of `url` from one pinned commit (the missing
+    /// baseline / rule-change recovery path), then commits and reloads before it is searchable.
     pub fn replace_repo(
         &mut self,
         url: &str,
         path: &Path,
         commit_id: ObjectId,
     ) -> Result<(), String> {
-        let repo = gix::open_opts(path, gix::open::Options::isolated())
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        let commit = repo
+        let repo = open_repo(path)?;
+        let tree = repo
+            .find_commit(commit_id)
+            .map_err(|e| format!("commit {commit_id}: {e}"))?
+            .tree()
+            .map_err(|e| e.to_string())?;
+        let target = list_tree_files(&tree)?;
+        let plan = full_plan(&repo, &target)?;
+        self.write_plan(url, commit_id, plan)
+    }
+
+    /// Publishes the target commit incrementally from the last published commit, replacing only
+    /// files whose path, mode or blob changed. Falls back to whole-repo replacement when the
+    /// published baseline is absent or unreadable.
+    pub fn update_repo(
+        &mut self,
+        url: &str,
+        path: &Path,
+        commit_id: ObjectId,
+    ) -> Result<bool, String> {
+        let repo = open_repo(path)?;
+        let current = self.state_now(url)?;
+        let target_s = commit_id.to_string();
+        if let Some(st) = &current {
+            if st.rules == RULES && st.commit == target_s {
+                return Ok(false);
+            }
+        }
+        let base = current
+            .as_ref()
+            .filter(|st| st.rules == RULES)
+            .and_then(|st| {
+                repo.rev_parse_single(st.commit.as_str())
+                    .ok()?
+                    .object()
+                    .ok()?
+                    .peel_to_commit()
+                    .ok()
+                    .map(|c| c.id)
+            });
+        let target_commit = repo
             .find_commit(commit_id)
             .map_err(|e| format!("commit {commit_id}: {e}"))?;
-        let tree = commit.tree().map_err(|e| e.to_string())?;
-        let mut rec = gix::traverse::tree::Recorder::default();
-        tree.traverse()
-            .breadthfirst(&mut rec)
-            .map_err(|e| e.to_string())?;
+        let target_tree = target_commit.tree().map_err(|e| e.to_string())?;
+        let target_files = list_tree_files(&target_tree)?;
+        if let (Some(st), Some(base_commit)) = (&current, base) {
+            if let Ok(base_tree) = repo.find_commit(base_commit).and_then(|c| c.tree()) {
+                if let Ok(base_files) = list_tree_files(&base_tree) {
+                    if let Some(plan) =
+                        incremental_plan(&repo, url, &base_files, &target_files, st.stats.clone())?
+                    {
+                        self.write_plan(url, commit_id, plan)?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        self.replace_repo(url, path, commit_id)?;
+        Ok(true)
+    }
 
-        let mut stats = Stats::default();
+    /// Deletes a repository's marker and every chunk. Does nothing when no marker exists.
+    pub fn delete_repo(&mut self, url: &str) -> Result<bool, String> {
+        if self.state_now(url)?.is_none() {
+            return Ok(false);
+        }
+        self.writer
+            .delete_term(Term::from_field_text(self.f.repo, url));
+        commit_and_reload(&mut self.writer, &mut self.reader, &mut self.unsettled)?;
+        Ok(true)
+    }
+
+    fn write_plan(&mut self, url: &str, commit_id: ObjectId, plan: Planned) -> Result<(), String> {
         let result = (|| -> Result<(), String> {
-            self.writer
-                .delete_term(Term::from_field_text(self.f.repo, url));
-            let mut blobs: Vec<(String, ObjectId)> = Vec::new();
-            for e in rec.records {
-                if e.mode.is_tree() {
-                    continue;
-                }
-                if !e.mode.is_blob() {
-                    stats.skip("not_regular");
-                    continue;
-                }
-                match std::str::from_utf8(e.filepath.as_ref()) {
-                    Ok(p) => blobs.push((p.to_owned(), e.oid)),
-                    Err(_) => stats.skip(text::Skip::UnreadablePath.as_str()),
+            if plan.full {
+                self.writer
+                    .delete_term(Term::from_field_text(self.f.repo, url));
+            } else {
+                self.writer
+                    .delete_term(Term::from_field_text(self.f.file_key, &repo_key(url)));
+                for key in &plan.delete_keys {
+                    self.writer
+                        .delete_term(Term::from_field_text(self.f.file_key, key));
                 }
             }
-            blobs.sort_by(|a, b| a.0.cmp(&b.0));
-            for (file_path, oid) in blobs {
-                let obj = repo
-                    .find_object(oid)
-                    .map_err(|e| format!("blob {oid}: {e}"))?;
-                let segs = match text::segments(&file_path, &oid.to_string(), &obj.data) {
-                    Ok(s) => s,
-                    Err(reason) => {
-                        stats.skip(reason.as_str());
-                        continue;
-                    }
-                };
-                stats.files += 1;
-                stats.bytes += obj.data.len() as u64;
-                for seg in segs {
-                    let mut doc = TantivyDocument::new();
-                    doc.add_text(self.f.kind, "chunk");
-                    doc.add_text(self.f.repo, url);
-                    doc.add_text(self.f.path, &seg.path);
-                    doc.add_text(self.f.lang, seg.lang);
-                    for token in &seg.tokens {
-                        doc.add_text(self.f.tokens, token);
-                    }
-                    for prefix in text::path_prefix_terms(&seg.path) {
-                        doc.add_text(self.f.path_prefixes, prefix);
-                    }
-                    doc.add_u64(self.f.start_line, seg.start_line as u64);
-                    doc.add_u64(self.f.end_line, seg.end_line as u64);
-                    doc.add_text(self.f.snippet, &seg.snippet);
-                    doc.add_text(self.f.blob_oid, &seg.blob_oid);
-                    doc.add_u64(self.f.is_test, seg.is_test as u64);
-                    self.writer.add_document(doc).map_err(|e| e.to_string())?;
-                    stats.segments += 1;
-                }
+            for seg in &plan.segments {
+                self.add_segment_doc(url, seg)?;
             }
-            // The marker is committed in the same transaction as the chunks.
-            let mut state = TantivyDocument::new();
-            state.add_text(self.f.kind, "state");
-            state.add_text(self.f.repo, url);
-            state.add_text(self.f.commit, commit_id.to_string());
-            state.add_text(self.f.rules, RULES);
-            state.add_text(self.f.stats, stats.json());
-            self.writer.add_document(state).map_err(|e| e.to_string())?;
+            self.add_state_doc(url, commit_id, &plan.stats)?;
             Ok(())
         })();
         if let Err(e) = result {
             let _ = self.writer.rollback();
             return Err(e);
         }
-        if let Err(e) = self.writer.commit() {
-            let _ = self.writer.rollback();
-            return Err(format!("commit search index: {e}"));
+        match self.writer.commit() {
+            Ok(_) => {}
+            Err(e) => {
+                let _ = self.writer.rollback();
+                self.unsettled = true;
+                return Err(format!("commit search index: {e}"));
+            }
         }
-        self.reader
-            .reload()
-            .map_err(|e| format!("reload search reader: {e}"))?;
+        if let Err(e) = self.reader.reload() {
+            self.unsettled = true;
+            return Err(format!("reload search reader: {e}"));
+        }
         Ok(())
     }
+
+    fn add_segment_doc(&mut self, url: &str, seg: &text::Segment) -> Result<(), String> {
+        let mut doc = TantivyDocument::new();
+        doc.add_text(self.f.kind, "chunk");
+        doc.add_text(self.f.repo, url);
+        doc.add_text(self.f.path, &seg.path);
+        doc.add_text(self.f.file_key, file_key(url, &seg.path));
+        doc.add_text(self.f.lang, seg.lang);
+        for token in &seg.tokens {
+            doc.add_text(self.f.tokens, token);
+        }
+        for prefix in text::path_prefix_terms(&seg.path) {
+            doc.add_text(self.f.path_prefixes, prefix);
+        }
+        doc.add_u64(self.f.start_line, seg.start_line as u64);
+        doc.add_u64(self.f.end_line, seg.end_line as u64);
+        doc.add_text(self.f.snippet, &seg.snippet);
+        doc.add_text(self.f.blob_oid, &seg.blob_oid);
+        doc.add_u64(self.f.is_test, seg.is_test as u64);
+        self.writer
+            .add_document(doc)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn add_state_doc(
+        &mut self,
+        url: &str,
+        commit_id: ObjectId,
+        stats: &Stats,
+    ) -> Result<(), String> {
+        // The marker is committed in the same transaction as the chunks.
+        let mut state = TantivyDocument::new();
+        state.add_text(self.f.kind, "state");
+        state.add_text(self.f.repo, url);
+        state.add_text(self.f.file_key, repo_key(url));
+        state.add_text(self.f.commit, commit_id.to_string());
+        state.add_text(self.f.rules, RULES);
+        state.add_text(self.f.stats, stats.json());
+        self.writer
+            .add_document(state)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn open_repo(path: &Path) -> Result<gix::Repository, String> {
+    gix::open_opts(path, gix::open::Options::isolated())
+        .map_err(|e| format!("open {}: {e}", path.display()))
+}
+
+fn list_tree_files(tree: &gix::Tree<'_>) -> Result<TreeFiles, String> {
+    let mut rec = gix::traverse::tree::Recorder::default();
+    tree.traverse()
+        .breadthfirst(&mut rec)
+        .map_err(|e| e.to_string())?;
+    let mut out = TreeFiles::default();
+    for e in rec.records {
+        if e.mode.is_tree() {
+            continue;
+        }
+        match std::str::from_utf8(e.filepath.as_ref()) {
+            Ok(path) => {
+                out.files.insert(
+                    path.to_owned(),
+                    FileEntry {
+                        oid: e.oid,
+                        mode: e.mode,
+                    },
+                );
+            }
+            Err(_) => out.unreadable_paths += 1,
+        }
+    }
+    Ok(out)
+}
+
+fn full_plan(repo: &gix::Repository, target: &TreeFiles) -> Result<Planned, String> {
+    let mut stats = Stats::default();
+    for _ in 0..target.unreadable_paths {
+        stats.skip(text::Skip::UnreadablePath.as_str());
+    }
+    let mut segments = Vec::new();
+    for (path, entry) in &target.files {
+        add_target_file(repo, path, entry, &mut stats, &mut segments)?;
+    }
+    Ok(Planned {
+        full: true,
+        delete_keys: Vec::new(),
+        segments,
+        stats,
+    })
+}
+
+/// Returns `Ok(None)` when the published baseline cannot supply old stats, asking the caller to
+/// fall back to a whole-repo rebuild. Target read errors are returned as `Err`.
+fn incremental_plan(
+    repo: &gix::Repository,
+    url: &str,
+    base: &TreeFiles,
+    target: &TreeFiles,
+    mut stats: Stats,
+) -> Result<Option<Planned>, String> {
+    let mut delete_keys = Vec::new();
+    let mut segments = Vec::new();
+    let paths: BTreeSet<&String> = base.files.keys().chain(target.files.keys()).collect();
+    for path in paths {
+        let old = base.files.get(path);
+        let new = target.files.get(path);
+        if let (Some(a), Some(b)) = (old, new) {
+            if a.oid == b.oid && a.mode == b.mode {
+                continue;
+            }
+        }
+        delete_keys.push(file_key(url, path));
+        if let Some(entry) = old {
+            if !remove_old_file(repo, path, entry, &mut stats)? {
+                return Ok(None);
+            }
+        }
+        if let Some(entry) = new {
+            add_target_file(repo, path, entry, &mut stats, &mut segments)?;
+        }
+    }
+    // Non-UTF-8 paths are not keyed, so reconcile their aggregate skip count directly.
+    if base.unreadable_paths > 0 {
+        stats.unskip_many(text::Skip::UnreadablePath.as_str(), base.unreadable_paths);
+    }
+    for _ in 0..target.unreadable_paths {
+        stats.skip(text::Skip::UnreadablePath.as_str());
+    }
+    Ok(Some(Planned {
+        full: false,
+        delete_keys,
+        segments,
+        stats,
+    }))
+}
+
+/// Removes one old file's contribution from the aggregate stats. Returns `Ok(false)` when the
+/// baseline blob cannot be read (so the caller rebuilds the whole repo).
+fn remove_old_file(
+    repo: &gix::Repository,
+    path: &str,
+    entry: &FileEntry,
+    stats: &mut Stats,
+) -> Result<bool, String> {
+    if !entry.mode.is_blob() {
+        stats.unskip("not_regular");
+        return Ok(true);
+    }
+    let Ok(obj) = repo.find_object(entry.oid) else {
+        return Ok(false);
+    };
+    match text::segments(path, &entry.oid.to_string(), &obj.data) {
+        Ok(segs) => {
+            stats.remove_file(obj.data.len(), segs.len());
+            Ok(true)
+        }
+        Err(reason) => {
+            stats.unskip(reason.as_str());
+            Ok(true)
+        }
+    }
+}
+
+fn add_target_file(
+    repo: &gix::Repository,
+    path: &str,
+    entry: &FileEntry,
+    stats: &mut Stats,
+    segments: &mut Vec<text::Segment>,
+) -> Result<(), String> {
+    if !entry.mode.is_blob() {
+        stats.skip("not_regular");
+        return Ok(());
+    }
+    let obj = repo
+        .find_object(entry.oid)
+        .map_err(|e| format!("blob {}: {e}", entry.oid))?;
+    match text::segments(path, &entry.oid.to_string(), &obj.data) {
+        Ok(mut segs) => {
+            stats.add_file(obj.data.len(), segs.len());
+            segments.append(&mut segs);
+        }
+        Err(reason) => stats.skip(reason.as_str()),
+    }
+    Ok(())
+}
+
+fn commit_and_reload(
+    writer: &mut IndexWriter,
+    reader: &mut IndexReader,
+    unsettled: &mut bool,
+) -> Result<(), String> {
+    match writer.commit() {
+        Ok(_) => {}
+        Err(e) => {
+            let _ = writer.rollback();
+            *unsettled = true;
+            return Err(format!("commit search index: {e}"));
+        }
+    }
+    if let Err(e) = reader.reload() {
+        *unsettled = true;
+        return Err(format!("reload search reader: {e}"));
+    }
+    Ok(())
 }
 
 impl Snapshot {
@@ -317,9 +646,13 @@ impl Snapshot {
             return Ok(None);
         };
         let doc: TantivyDocument = self.searcher.doc(*addr).map_err(|e| e.to_string())?;
+        let stats = text_of(&doc, self.f.stats)
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         Ok(Some(RepoState {
             commit: text_of(&doc, self.f.commit).unwrap_or_default(),
             rules: text_of(&doc, self.f.rules).unwrap_or_default(),
+            stats,
         }))
     }
 
@@ -457,17 +790,3 @@ pub fn commit_readable(repo_path: &Path, commit: &str) -> bool {
 
 /// Shared engine slot: created lazily only when search is enabled and there is work to publish.
 pub type Shared = Mutex<Option<Engine>>;
-
-pub fn with_engine<T>(
-    slot: &Shared,
-    root: &Path,
-    f: impl FnOnce(&mut Engine) -> Result<T, String>,
-) -> Result<T, String> {
-    let mut guard = slot
-        .lock()
-        .map_err(|_| "search engine lock poisoned".to_owned())?;
-    if guard.is_none() {
-        *guard = Some(Engine::open_or_create(root)?);
-    }
-    f(guard.as_mut().unwrap())
-}

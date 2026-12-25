@@ -108,6 +108,7 @@ pub struct Fixture {
     pub repos: BTreeMap<String, PathBuf>,
     pub shas: BTreeMap<String, String>,
     spec: ConfigSpec,
+    git_bin: PathBuf,
 }
 
 impl Fixture {
@@ -164,6 +165,7 @@ impl Fixture {
             repos: work_dirs,
             shas,
             spec,
+            git_bin: git_bin.to_path_buf(),
         }
     }
 
@@ -179,11 +181,48 @@ impl Fixture {
         self.tmp.path().join("up").join(format!("{repo}.git"))
     }
 
-    /// Rewrites the config file and SIGHUP-reloads it.
+    /// Drops the current `RepoCache` and opens a fresh one over the same cache directory and
+    /// persisted search index, waiting briefly for background tasks to release the dir lock.
+    pub async fn reopen_cache(self) -> Fixture {
+        let base = format!("file://{}/up/", self.tmp.path().display());
+        let Fixture {
+            tmp,
+            cache_dir,
+            config_path,
+            config,
+            cache,
+            repos,
+            shas,
+            spec,
+            git_bin,
+        } = self;
+        drop(cache);
+        for _ in 0..500 {
+            if let Ok(cache) = RepoCache::open(config.clone()) {
+                return Fixture {
+                    tmp,
+                    cache_dir,
+                    config_path,
+                    config,
+                    cache: Arc::new(cache.with_upstream(&base, &git_bin)),
+                    repos,
+                    shas,
+                    spec,
+                    git_bin,
+                };
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("cache dir stayed locked after dropping the old cache");
+    }
+
+    /// Rewrites the config file and SIGHUP-reloads it, triggering the background reconcile
+    /// the server performs after a successful reload.
     pub fn reload(&mut self, spec: ConfigSpec) {
         std::fs::write(&self.config_path, render_config(&self.cache_dir, &spec)).unwrap();
         self.config.reload().unwrap();
         self.spec = spec;
+        self.cache.schedule_search_reconcile();
     }
 
     pub fn spec(&self) -> &ConfigSpec {
@@ -243,6 +282,10 @@ impl Fixture {
         token: Option<&str>,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
+        // Fixture requests wait for already queued background publication so tests can observe
+        // settled search state without racing the single writer. The server's real queries do not
+        // wait; they observe whatever was published at that instant.
+        self.cache.search_index().wait_idle().await;
         let mut req = Request::builder().method(method).uri(path);
         if let Some(t) = token {
             req = req.header("authorization", format!("Bearer {t}"));
@@ -259,6 +302,11 @@ impl Fixture {
             .oneshot(req)
             .await
             .unwrap();
+        if path != "/v2/search_code" {
+            // Requests such as /v1/list and /v1/read may have triggered a refresh, enqueueing
+            // publication; settle it before returning to the test.
+            self.cache.search_index().wait_idle().await;
+        }
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let value = if bytes.is_empty() {
