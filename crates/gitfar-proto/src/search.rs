@@ -19,21 +19,30 @@ pub const SEARCH_SNIPPET_BUDGET: usize = 12_000;
 pub enum SearchMode {
     Token,
     Definition,
+    Words,
+    Auto,
 }
 
 impl SearchMode {
     /// Modes this build implements and may advertise to clients.
-    pub const ALL: &'static [SearchMode] = &[SearchMode::Token, SearchMode::Definition];
+    pub const ALL: &'static [SearchMode] = &[
+        SearchMode::Token,
+        SearchMode::Definition,
+        SearchMode::Words,
+        SearchMode::Auto,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             SearchMode::Token => "token",
             SearchMode::Definition => "definition",
+            SearchMode::Words => "words",
+            SearchMode::Auto => "auto",
         }
     }
 
     pub fn default_mode() -> SearchMode {
-        SearchMode::Token
+        SearchMode::Auto
     }
 }
 
@@ -58,6 +67,8 @@ pub enum SearchCoverage {
 pub enum SearchWarning {
     ContextBudgetTruncated,
     DefinitionCoverageIncomplete,
+    AutoFallback,
+    GlossaryConceptsOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -65,7 +76,7 @@ pub enum SearchWarning {
 pub struct SearchRequest {
     /// Non-blank query; literal modes preserve outer whitespace.
     pub query: String,
-    /// Defaults to the current default mode (`token` in this build).
+    /// Defaults to `auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<SearchMode>,
     /// Specific repository URLs. Absent searches every authorized indexed repository; an

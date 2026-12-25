@@ -128,10 +128,16 @@ impl Fx {
         let visible_sha = add_repo(
             tmp.path(),
             VISIBLE,
-            &[(
-                "src/retry.rs",
-                b"pub fn retry() { let code = \"E_0042_00_07\"; }\n",
-            )],
+            &[
+                (
+                    "src/retry.rs",
+                    b"pub fn retry() { let code = \"E_0042_00_07\"; }\n",
+                ),
+                (
+                    "src/refund.rs",
+                    b"pub fn refund_and_retry() { let refund = 1; let retry = 2; }\n",
+                ),
+            ],
         );
         let hidden_sha = add_repo(
             tmp.path(),
@@ -146,6 +152,7 @@ impl Fx {
              public_hosts = [\"127.0.0.1\"]\nallowed_origins = [\"https://good.example:*\"]\n\
              [cache]\ndisk_budget = \"1GB\"\ndisk_min_free = \"0B\"\n\
              [search]\nrepos = [\"{VISIBLE}\", \"{HIDDEN}\"]\n\
+             [search.glossary]\nrefund = [\"退款\"]\nretry = [\"重试\"]\n\
              [[client_tokens]]\nid = \"all\"\nhash = \"{GLOBAL}\"\n\
              [[client_tokens]]\nid = \"scoped\"\nhash = \"{}\"\nscope = [\"{VISIBLE}\"]\n",
             cache_dir.display(),
@@ -358,6 +365,13 @@ async fn search_code_is_opt_in_and_readable() {
     assert_eq!(required(&tool.input_schema), ["query"]);
     assert_eq!(tool.input_schema["additionalProperties"], false);
     assert!(tool.input_schema["properties"]["repos"].is_object());
+    let input_text = serde_json::to_string(tool.input_schema.as_ref()).unwrap();
+    for mode in ["token", "definition", "words", "auto"] {
+        assert!(
+            input_text.contains(&format!("\"{mode}\"")),
+            "shared modes advertise {mode}: {input_text}"
+        );
+    }
     assert!(
         tool.input_schema["properties"].get("cursor").is_none(),
         "search_code must not inject the single-repo cursor"
@@ -496,6 +510,54 @@ async fn search_code_is_opt_in_and_readable() {
             .await,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn search_code_renders_actual_route_and_fallback_warnings() {
+    let fx = Fx::search_enabled();
+    for repo in [VISIBLE, HIDDEN] {
+        let (status, r) = fx
+            .http_json("/v1/list", "gfr_good", json!({"repo": repo}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "warm {repo}: {r}");
+    }
+    let c = fx.client().await;
+
+    // Structured identifier with no exact full-word hit falls back to words.
+    let auto = call(&c, "search_code", json!({"query": "retry_code"})).await;
+    assert_eq!(auto.is_error, Some(false), "{}", text(&auto));
+    let s = auto.structured_content.clone().unwrap();
+    assert_eq!(s["diagnostics"]["route"], "words", "{s}");
+    assert_eq!(
+        s["diagnostics"]["warnings"],
+        json!(["auto_fallback"]),
+        "{s}"
+    );
+    let body = text(&auto);
+    assert!(
+        body.contains("route=words") && body.contains("warnings=auto_fallback"),
+        "{body}"
+    );
+
+    // Chinese business question hits glossary concepts only after the strict query is empty.
+    let glossary = call(&c, "search_code", json!({"query": "退款失败如何重试"})).await;
+    assert_eq!(glossary.is_error, Some(false), "{}", text(&glossary));
+    let s = glossary.structured_content.clone().unwrap();
+    assert_eq!(s["diagnostics"]["route"], "words", "{s}");
+    assert_eq!(
+        s["diagnostics"]["warnings"],
+        json!(["glossary_concepts_only"]),
+        "{s}"
+    );
+    let hits = s["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{s}");
+    assert_eq!(hits[0]["path"], "src/refund.rs", "{s}");
+    let body = text(&glossary);
+    assert!(
+        body.contains("route=words") && body.contains("warnings=glossary_concepts_only"),
+        "{body}"
+    );
+    c.cancel().await.unwrap();
 }
 
 #[tokio::test]

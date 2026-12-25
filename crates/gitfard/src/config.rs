@@ -1,6 +1,6 @@
 //! Server configuration (spec §4.1): TOML loading, validation, and SIGHUP hot reload.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -41,6 +41,10 @@ pub struct SearchConfig {
     /// by the allowlist/denylist are indexed.
     #[serde(default)]
     pub repos: Vec<String>,
+    /// Optional business glossary: primary code word -> aliases used by a question. Applied at
+    /// query time so editing aliases never requires reindexing documents.
+    #[serde(default)]
+    pub glossary: BTreeMap<String, Vec<String>>,
 }
 
 impl SearchConfig {
@@ -230,6 +234,17 @@ impl Config {
         canonicalize_all(&mut c.denylist, "denylist")?;
         canonicalize_all(&mut c.warm_list, "warm_list")?;
         canonicalize_all(&mut c.search.repos, "search.repos")?;
+        for (word, aliases) in &c.search.glossary {
+            if word.trim().is_empty() {
+                return Err(err("search.glossary: key must not be blank"));
+            }
+            if aliases.iter().any(|a| a.trim().is_empty()) {
+                return Err(err(format!(
+                    "search.glossary {:?}: alias must not be blank",
+                    word.trim()
+                )));
+            }
+        }
         for t in &mut c.client_tokens {
             if let Some(scope) = &mut t.scope {
                 canonicalize_all(scope, &format!("client_tokens {:?} scope", t.id))?;

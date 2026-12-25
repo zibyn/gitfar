@@ -25,7 +25,12 @@ use crate::authz::{authorize, canonicalize};
 use crate::cache::{Readiness, RepoCache};
 use crate::config::{Config, ConfigHandle};
 use crate::http::TokenCtx;
-use index::{DefinitionQuery, Engine, QueryInput, QueryMatcher, Snapshot};
+use index::{DefinitionQuery, Engine, QueryInput, QueryMatcher, Snapshot, WordsQuery};
+
+/// Rendered plain text (hit headers, snippets and diagnostics footer) is capped at 64 KiB.
+const SEARCH_PLAIN_BYTE_BUDGET: usize = 64 * 1024;
+/// Reserved before snippets so routing and warning diagnostics always fit.
+const DIAGNOSTICS_RESERVE_BYTES: usize = 512;
 
 /// Root of the persistent, independent index directory (`<cache_dir>/search`).
 pub fn index_root(cache_dir: &Path) -> PathBuf {
@@ -445,14 +450,101 @@ fn coverage_name(c: SearchCoverage) -> &'static str {
 }
 
 struct Prepared {
-    matcher: QueryMatcher,
+    requested: SearchMode,
+    auto_primary: SearchMode,
+    token_matcher: QueryMatcher,
+    definition_matcher: QueryMatcher,
+    words_matcher: QueryMatcher,
     lang: Option<String>,
     path_prefix: Option<String>,
     prefer_tests: Option<bool>,
     k: usize,
 }
 
-fn prepare(req: &SearchRequest) -> Result<Prepared, gitfar_proto::ErrorBody> {
+impl Prepared {
+    fn initial_route(&self) -> SearchMode {
+        if self.requested == SearchMode::Auto {
+            self.auto_primary
+        } else {
+            self.requested
+        }
+    }
+}
+
+fn definition_matcher(query: &str) -> QueryMatcher {
+    let (name, owner) = text::definition_query(query).unwrap_or_else(|| (String::new(), None));
+    QueryMatcher::Definition(DefinitionQuery {
+        name_folded: name.to_lowercase(),
+        name_exact: name,
+        owner_folded: owner.as_ref().map(|o| o.to_lowercase()),
+        owner_exact: owner,
+    })
+}
+
+fn matching_glossary_concepts(
+    query: &str,
+    glossary: &BTreeMap<String, Vec<String>>,
+) -> Vec<Vec<String>> {
+    let query_terms: BTreeSet<String> = text::word_terms(query).into_iter().collect();
+    let mut out = Vec::new();
+    for (main, aliases) in glossary {
+        let mut matches = false;
+        for variant in std::iter::once(main).chain(aliases.iter()) {
+            let tokens = text::word_terms(variant);
+            if !tokens.is_empty() && tokens.iter().all(|t| query_terms.contains(t)) {
+                matches = true;
+                break;
+            }
+        }
+        if !matches {
+            continue;
+        }
+        let mut terms = Vec::new();
+        let mut seen = BTreeSet::new();
+        for variant in std::iter::once(main).chain(aliases.iter()) {
+            for token in text::word_terms(variant) {
+                if seen.insert(token.clone()) {
+                    terms.push(token);
+                }
+            }
+        }
+        if !terms.is_empty() {
+            out.push(terms);
+        }
+    }
+    out
+}
+
+fn words_matcher(query: &str, glossary: &BTreeMap<String, Vec<String>>) -> QueryMatcher {
+    let concepts = text::word_terms(query)
+        .into_iter()
+        .map(|term| vec![term])
+        .collect();
+    QueryMatcher::Words(WordsQuery {
+        concepts,
+        glossary_concepts: matching_glossary_concepts(query, glossary),
+        phrase: text::phrase_tokens(query),
+    })
+}
+
+/// `auto` picks the first concrete route from the query shape alone.
+fn auto_primary(query: &str) -> SearchMode {
+    let q = query.trim();
+    if text::definition_query(q).is_some() && (q.contains('.') || q.contains("::")) {
+        return SearchMode::Definition;
+    }
+    if !q.is_empty()
+        && !q.chars().any(char::is_whitespace)
+        && q.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && q.chars()
+            .any(|c| c == '_' || c.is_ascii_digit() || c.is_ascii_uppercase())
+    {
+        return SearchMode::Token;
+    }
+    SearchMode::Words
+}
+
+fn prepare(req: &SearchRequest, cfg: &Config) -> Result<Prepared, gitfar_proto::ErrorBody> {
     req.validate().map_err(invalid)?;
     let path_prefix = match &req.path_prefix {
         Some(raw) => Some(normalize_path_prefix(raw).map_err(invalid)?),
@@ -461,23 +553,20 @@ fn prepare(req: &SearchRequest) -> Result<Prepared, gitfar_proto::ErrorBody> {
     let lang = req.lang.as_ref().map(|l| l.trim().to_ascii_lowercase());
     // Default preference is implementation; callers may ask for tests.
     let prefer_tests = Some(matches!(req.prefer, Some(SearchPrefer::Tests)));
-    let matcher = match req.mode() {
-        SearchMode::Token => QueryMatcher::Token {
-            tokens: text::query_tokens(&req.query),
-        },
-        SearchMode::Definition => {
-            let (name, owner) =
-                text::definition_query(&req.query).unwrap_or_else(|| (String::new(), None));
-            QueryMatcher::Definition(DefinitionQuery {
-                name_folded: name.to_lowercase(),
-                name_exact: name,
-                owner_folded: owner.as_ref().map(|o| o.to_lowercase()),
-                owner_exact: owner,
-            })
-        }
+    let requested = req.mode();
+    let primary = if requested == SearchMode::Auto {
+        auto_primary(&req.query)
+    } else {
+        requested
     };
     Ok(Prepared {
-        matcher,
+        requested,
+        auto_primary: primary,
+        token_matcher: QueryMatcher::Token {
+            tokens: text::query_tokens(&req.query),
+        },
+        definition_matcher: definition_matcher(&req.query),
+        words_matcher: words_matcher(&req.query, &cfg.search.glossary),
         lang,
         path_prefix,
         prefer_tests,
@@ -537,8 +626,8 @@ async fn run_inner(
             "not found",
         ));
     }
-    let prepared = prepare(&req)?;
-    let route = req.mode();
+    let prepared = prepare(&req, &cfg)?;
+    let route = prepared.initial_route();
     let enabled = enabled_repos(&cfg);
     let scope = token.scope.as_deref();
     let targets: Vec<String> = match &req.repos {
@@ -587,7 +676,7 @@ async fn run_inner(
         let Some(snap) = search.snapshot() else {
             return Ok(empty_response(route, SearchCoverage::NotReady));
         };
-        search_snapshot(&snap, &targets, &items, &prepared, route)
+        search_snapshot(&snap, &targets, &items, &prepared)
     })
     .await
     .map_err(internal)?
@@ -600,7 +689,6 @@ fn search_snapshot(
     targets: &[String],
     items: &[RepoItem],
     prepared: &Prepared,
-    route: SearchMode,
 ) -> Result<SearchResponse, String> {
     let mut usable: BTreeMap<String, String> = BTreeMap::new();
     let mut lagging = false;
@@ -636,42 +724,106 @@ fn search_snapshot(
     };
     let mut hits = Vec::new();
     let mut warnings = Vec::new();
-    if route == SearchMode::Definition && !usable.is_empty() && definition_incomplete {
-        warnings.push(SearchWarning::DefinitionCoverageIncomplete);
-    }
+    let mut docs = Vec::new();
+    let mut glossary_only = false;
+    let mut route = prepared.initial_route();
     if !usable.is_empty() {
-        let docs = snap.search(&QueryInput {
+        let input = |matcher: QueryMatcher| QueryInput {
             repos: usable.keys().cloned().collect(),
-            matcher: prepared.matcher.clone(),
+            matcher,
             lang: prepared.lang.clone(),
             path_prefix: prepared.path_prefix.clone(),
             prefer_tests: prepared.prefer_tests,
-        })?;
-        let mut used_chars = 0usize;
-        for doc in docs {
-            if hits.len() >= prepared.k {
-                break;
-            }
-            let chars = doc.snippet.chars().count();
-            if used_chars + chars > SEARCH_SNIPPET_BUDGET {
-                if !warnings.contains(&SearchWarning::ContextBudgetTruncated) {
-                    warnings.push(SearchWarning::ContextBudgetTruncated);
+        };
+        match prepared.requested {
+            SearchMode::Auto => {
+                if prepared.auto_primary == SearchMode::Words {
+                    let r = snap.search(&input(prepared.words_matcher.clone()))?;
+                    route = SearchMode::Words;
+                    glossary_only = r.glossary_only;
+                    docs = r.docs;
+                } else {
+                    let primary_matcher = if prepared.auto_primary == SearchMode::Definition {
+                        prepared.definition_matcher.clone()
+                    } else {
+                        prepared.token_matcher.clone()
+                    };
+                    let first = snap.search(&input(primary_matcher))?;
+                    if first.docs.is_empty() {
+                        let second = snap.search(&input(prepared.words_matcher.clone()))?;
+                        warnings.push(SearchWarning::AutoFallback);
+                        route = SearchMode::Words;
+                        glossary_only = second.glossary_only;
+                        docs = second.docs;
+                    } else {
+                        route = prepared.auto_primary;
+                        docs = first.docs;
+                    }
                 }
-                continue;
             }
-            used_chars += chars;
-            let resolved_commit = usable.get(&doc.repo).cloned().unwrap_or_default();
-            hits.push(SearchHit {
-                repo: doc.repo,
-                resolved_commit,
-                path: doc.path,
-                start_line: doc.start_line,
-                end_line: doc.end_line,
-                lang: doc.lang,
-                symbol: doc.symbol,
-                snippet: doc.snippet,
-            });
+            SearchMode::Token => {
+                let r = snap.search(&input(prepared.token_matcher.clone()))?;
+                route = SearchMode::Token;
+                docs = r.docs;
+            }
+            SearchMode::Definition => {
+                let r = snap.search(&input(prepared.definition_matcher.clone()))?;
+                route = SearchMode::Definition;
+                docs = r.docs;
+            }
+            SearchMode::Words => {
+                let r = snap.search(&input(prepared.words_matcher.clone()))?;
+                route = SearchMode::Words;
+                glossary_only = r.glossary_only;
+                docs = r.docs;
+            }
         }
+    }
+    if route == SearchMode::Definition && !usable.is_empty() && definition_incomplete {
+        warnings.push(SearchWarning::DefinitionCoverageIncomplete);
+    }
+    if glossary_only {
+        warnings.push(SearchWarning::GlossaryConceptsOnly);
+    }
+    let mut used_chars = 0usize;
+    let mut used_bytes = 0usize;
+    let byte_limit = SEARCH_PLAIN_BYTE_BUDGET - DIAGNOSTICS_RESERVE_BYTES;
+    for doc in docs {
+        if hits.len() >= prepared.k {
+            break;
+        }
+        let chars = doc.snippet.chars().count();
+        let resolved_commit = usable.get(&doc.repo).cloned().unwrap_or_default();
+        let header_bytes = doc.repo.len()
+            + 1
+            + doc.path.len()
+            + 1
+            + doc.start_line.to_string().len()
+            + 1
+            + doc.end_line.to_string().len()
+            + 1
+            + resolved_commit.len()
+            + 1;
+        let snippet_bytes = doc.snippet.len() + usize::from(!doc.snippet.ends_with('\n'));
+        let bytes = header_bytes + snippet_bytes;
+        if used_chars + chars > SEARCH_SNIPPET_BUDGET || used_bytes + bytes > byte_limit {
+            if !warnings.contains(&SearchWarning::ContextBudgetTruncated) {
+                warnings.push(SearchWarning::ContextBudgetTruncated);
+            }
+            continue;
+        }
+        used_chars += chars;
+        used_bytes += bytes;
+        hits.push(SearchHit {
+            repo: doc.repo,
+            resolved_commit,
+            path: doc.path,
+            start_line: doc.start_line,
+            end_line: doc.end_line,
+            lang: doc.lang,
+            symbol: doc.symbol,
+            snippet: doc.snippet,
+        });
     }
     Ok(SearchResponse {
         hits,

@@ -8,7 +8,10 @@ use std::sync::Mutex;
 
 use gix::ObjectId;
 use tantivy::collector::{DocSetCollector, TopDocs};
-use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, TermQuery, TermSetQuery};
+use tantivy::query::{
+    BooleanQuery, BoostQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query, TermQuery,
+    TermSetQuery,
+};
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, TextFieldIndexing,
     TextOptions, Value as _, STRING,
@@ -18,6 +21,16 @@ use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 use super::text::{self, RULES};
 
 const WRITER_BYTES: usize = 50_000_000;
+const NAME_WEIGHT: f32 = 3.0;
+const DOC_WEIGHT: f32 = 1.2;
+const BODY_WEIGHT: f32 = 1.0;
+const PATH_WEIGHT: f32 = 0.55;
+const DISMAX_TIE_BREAKER: f32 = 0.05;
+const PHRASE_BOOST: f32 = 1.5;
+const PREFER_IMPLEMENTATION_TEST_FACTOR: f32 = 0.55;
+const PREFER_TESTS_TEST_FACTOR: f32 = 1.8;
+/// Moderately pushes later segments of the same file behind other files' hits.
+const SAME_FILE_FACTOR: f32 = 0.5;
 
 #[derive(Clone, Copy)]
 struct Fields {
@@ -42,6 +55,10 @@ struct Fields {
     rules: Field,
     stats: Field,
     file_key: Field,
+    name_words: Field,
+    doc_words: Field,
+    body_words: Field,
+    path_words: Field,
 }
 
 impl Fields {
@@ -73,6 +90,10 @@ impl Fields {
             rules: f("rules")?,
             stats: f("stats")?,
             file_key: f("file_key")?,
+            name_words: f("name_words")?,
+            doc_words: f("doc_words")?,
+            body_words: f("body_words")?,
+            path_words: f("path_words")?,
         })
     }
 }
@@ -91,6 +112,22 @@ fn raw_terms() -> TextOptions {
 
 fn exact_terms() -> TextOptions {
     raw_terms().set_stored()
+}
+
+fn words_terms() -> TextOptions {
+    TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer("whitespace")
+            .set_index_option(IndexRecordOption::WithFreqs),
+    )
+}
+
+fn name_words_terms() -> TextOptions {
+    TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer("whitespace")
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+    )
 }
 
 fn build_schema() -> Schema {
@@ -126,6 +163,10 @@ fn build_schema() -> Schema {
     // Unambiguous key for one chunk file (`file:<url-len>:<url>:<path>`), and the single repo
     // state marker (`state:<url-len>:<url>`).
     b.add_text_field("file_key", STRING);
+    b.add_text_field("name_words", name_words_terms());
+    b.add_text_field("doc_words", words_terms());
+    b.add_text_field("body_words", words_terms());
+    b.add_text_field("path_words", words_terms());
     b.build()
 }
 
@@ -175,10 +216,22 @@ pub struct DefinitionQuery {
     pub owner_folded: Option<String>,
 }
 
+/// `words` query built at query time from the question and current glossary.
+#[derive(Clone)]
+pub struct WordsQuery {
+    /// Strict concepts, each a list of term variants (one variant for a query word).
+    pub concepts: Vec<Vec<String>>,
+    /// Glossary concepts matched in the question, used only when strict matching has zero hits.
+    pub glossary_concepts: Vec<Vec<String>>,
+    /// Ordered name subwords (2..=5) for the unexpanded phrase boost.
+    pub phrase: Option<Vec<String>>,
+}
+
 #[derive(Clone)]
 pub enum QueryMatcher {
     Token { tokens: Vec<String> },
     Definition(DefinitionQuery),
+    Words(WordsQuery),
 }
 
 pub struct QueryInput {
@@ -200,8 +253,15 @@ pub struct HitDoc {
     pub symbol: Option<String>,
     pub snippet: String,
     pub score: f32,
+    pub is_test: bool,
     /// Exact-case definition match; ordered before case-folded matches.
     exact: bool,
+}
+
+pub struct SearchResult {
+    pub docs: Vec<HitDoc>,
+    /// The strict query had zero hits and glossary concepts were executed instead.
+    pub glossary_only: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -503,7 +563,10 @@ impl Engine {
         if let Some(symbol) = &seg.symbol {
             doc.add_text(self.f.symbol, symbol);
             doc.add_text(self.f.symbol_folded, symbol.to_lowercase());
+            doc.add_text(self.f.name_words, text::words_index_text(symbol));
         }
+        doc.add_text(self.f.body_words, text::words_index_text(&seg.snippet));
+        doc.add_text(self.f.path_words, text::words_index_text(&seg.path));
         if let Some(owner) = &seg.owner {
             if !owner.is_empty() {
                 doc.add_text(self.f.owner, owner);
@@ -512,6 +575,7 @@ impl Engine {
         }
         if let Some(text) = &seg.doc {
             doc.add_text(self.f.doc, text);
+            doc.add_text(self.f.doc_words, text::words_index_text(text));
         }
         self.writer
             .add_document(doc)
@@ -747,36 +811,50 @@ impl Snapshot {
         }))
     }
 
-    /// One Searcher serves filtering, matching and hit metadata for the whole query.
-    pub fn search(&self, input: &QueryInput) -> Result<Vec<HitDoc>, String> {
-        if input.repos.is_empty() {
-            return Ok(Vec::new());
-        }
-        let definition = match &input.matcher {
-            QueryMatcher::Definition(q) => Some(q),
-            QueryMatcher::Token { .. } => None,
-        };
-        if matches!(&input.matcher, QueryMatcher::Token { tokens } if tokens.is_empty())
-            || definition.is_some_and(|q| q.name_exact.is_empty())
-        {
-            return Ok(Vec::new());
-        }
-        let mut subs: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    fn base_filter(&self, input: &QueryInput) -> Vec<(Occur, Box<dyn Query>)> {
         let repo_terms: Vec<Term> = input
             .repos
             .iter()
             .map(|r| Term::from_field_text(self.f.repo, r))
             .collect();
-        subs.push((Occur::Must, Box::new(TermSetQuery::new(repo_terms))));
-        subs.push((
-            Occur::Must,
-            Box::new(TermQuery::new(
-                Term::from_field_text(self.f.kind, "chunk"),
-                IndexRecordOption::Basic,
-            )),
-        ));
+        let mut subs: Vec<(Occur, Box<dyn Query>)> = vec![
+            (Occur::Must, Box::new(TermSetQuery::new(repo_terms))),
+            (
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.f.kind, "chunk"),
+                    IndexRecordOption::Basic,
+                )),
+            ),
+        ];
+        if let Some(lang) = &input.lang {
+            subs.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.f.lang, lang),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        if let Some(prefix) = &input.path_prefix {
+            subs.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.f.path_prefixes, prefix),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        subs
+    }
+
+    fn basic_query(&self, input: &QueryInput) -> Option<Box<dyn Query>> {
+        let mut subs = self.base_filter(input);
         match &input.matcher {
             QueryMatcher::Token { tokens } => {
+                if tokens.is_empty() {
+                    return None;
+                }
                 for token in tokens {
                     subs.push((
                         Occur::Must,
@@ -788,6 +866,9 @@ impl Snapshot {
                 }
             }
             QueryMatcher::Definition(q) => {
+                if q.name_exact.is_empty() {
+                    return None;
+                }
                 subs.push((
                     Occur::Must,
                     Box::new(TermQuery::new(
@@ -836,30 +917,220 @@ impl Snapshot {
                     ));
                 }
             }
+            QueryMatcher::Words(_) => return None,
         }
-        if let Some(lang) = &input.lang {
-            subs.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(self.f.lang, lang),
-                    IndexRecordOption::Basic,
-                )),
-            ));
+        Some(Box::new(BooleanQuery::new(subs)))
+    }
+
+    fn words_query(
+        &self,
+        input: &QueryInput,
+        concepts: &[Vec<String>],
+        phrase: Option<&[String]>,
+    ) -> Option<Box<dyn Query>> {
+        if concepts.is_empty() {
+            return None;
         }
-        if let Some(prefix) = &input.path_prefix {
-            subs.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(self.f.path_prefixes, prefix),
-                    IndexRecordOption::Basic,
-                )),
-            ));
+        let mut clauses = self.base_filter(input);
+        let mut concept_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for terms in concepts {
+            let mut disjuncts: Vec<Box<dyn Query>> = Vec::new();
+            for term in terms {
+                for (field, weight) in [
+                    (self.f.name_words, NAME_WEIGHT),
+                    (self.f.doc_words, DOC_WEIGHT),
+                    (self.f.body_words, BODY_WEIGHT),
+                    (self.f.path_words, PATH_WEIGHT),
+                ] {
+                    let tq = TermQuery::new(
+                        Term::from_field_text(field, term),
+                        IndexRecordOption::WithFreqs,
+                    );
+                    disjuncts.push(Box::new(BoostQuery::new(Box::new(tq), weight)));
+                }
+            }
+            if !disjuncts.is_empty() {
+                concept_clauses.push((
+                    Occur::Should,
+                    Box::new(DisjunctionMaxQuery::with_tie_breaker(
+                        disjuncts,
+                        DISMAX_TIE_BREAKER,
+                    )),
+                ));
+            }
         }
-        let q = BooleanQuery::new(subs);
+        let n = concept_clauses.len();
+        if n == 0 {
+            return None;
+        }
+        let required = if n <= 2 { n } else { (2 * n).div_ceil(3) };
+        clauses.push((
+            Occur::Must,
+            Box::new(BooleanQuery::with_minimum_required_clauses(
+                concept_clauses,
+                required,
+            )),
+        ));
+        // Phrase and filters are optional boost/filters, never concept-count substitutes.
+        if let Some(phrase) = phrase {
+            if (2..=5).contains(&phrase.len()) {
+                let terms: Vec<Term> = phrase
+                    .iter()
+                    .map(|t| Term::from_field_text(self.f.name_words, t))
+                    .collect();
+                clauses.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(
+                        Box::new(PhraseQuery::new(terms)),
+                        PHRASE_BOOST,
+                    )),
+                ));
+            }
+        }
+        Some(Box::new(BooleanQuery::new(clauses)))
+    }
+
+    fn search_words(
+        &self,
+        input: &QueryInput,
+        concepts: &[Vec<String>],
+        phrase: Option<&[String]>,
+    ) -> Result<Vec<HitDoc>, String> {
+        let Some(q) = self.words_query(input, concepts, phrase) else {
+            return Ok(Vec::new());
+        };
         let top = self
             .searcher
             .search(
-                &q,
+                q.as_ref(),
+                &TopDocs::with_limit(gitfar_proto::SEARCH_CANDIDATE_POOL).order_by_score(),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut hits = Vec::with_capacity(top.len());
+        for (score, addr) in top {
+            let doc: TantivyDocument = self.searcher.doc(addr).map_err(|e| e.to_string())?;
+            let is_test = doc.get_first(self.f.is_test).and_then(|v| v.as_u64()) == Some(1);
+            let start_line = doc
+                .get_first(self.f.start_line)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let end_line = doc
+                .get_first(self.f.end_line)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            hits.push(HitDoc {
+                repo: text_of(&doc, self.f.repo).unwrap_or_default(),
+                path: text_of(&doc, self.f.path).unwrap_or_default(),
+                start_line,
+                end_line,
+                lang: text_of(&doc, self.f.lang).unwrap_or_default(),
+                symbol: text_of(&doc, self.f.symbol),
+                snippet: text_of(&doc, self.f.snippet).unwrap_or_default(),
+                score,
+                is_test,
+                exact: false,
+            });
+        }
+        Ok(self.rerank_words(hits, input.prefer_tests))
+    }
+
+    /// Reranks already-authorized candidates: same-repo identical bodies collapse, tests carry
+    /// the preference multiplier, and later segments of one file are moderately postponed.
+    fn rerank_words(&self, docs: Vec<HitDoc>, prefer_tests: Option<bool>) -> Vec<HitDoc> {
+        let mut seen = std::collections::HashSet::new();
+        let mut docs: Vec<HitDoc> = docs
+            .into_iter()
+            .filter(|d| seen.insert((d.repo.clone(), d.snippet.clone())))
+            .collect();
+        let prefer_tests = prefer_tests.unwrap_or(false);
+        for d in &mut docs {
+            if prefer_tests {
+                if d.is_test {
+                    d.score *= PREFER_TESTS_TEST_FACTOR;
+                }
+            } else if d.is_test {
+                d.score *= PREFER_IMPLEMENTATION_TEST_FACTOR;
+            }
+        }
+        let mut file_counts: BTreeMap<(String, String), i32> = BTreeMap::new();
+        let mut out = Vec::with_capacity(docs.len());
+        while !docs.is_empty() {
+            let mut best = 0usize;
+            let mut best_score = f32::NEG_INFINITY;
+            for (i, d) in docs.iter().enumerate() {
+                let seen_in_file = file_counts
+                    .get(&(d.repo.clone(), d.path.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                let adjusted = d.score * SAME_FILE_FACTOR.powi(seen_in_file);
+                let better = if i == 0 {
+                    true
+                } else if (adjusted - best_score).abs() <= 1e-6 {
+                    (d.repo.as_str(), d.path.as_str(), d.start_line)
+                        < (
+                            docs[best].repo.as_str(),
+                            docs[best].path.as_str(),
+                            docs[best].start_line,
+                        )
+                } else {
+                    adjusted > best_score
+                };
+                if better {
+                    best = i;
+                    best_score = adjusted;
+                }
+            }
+            let d = docs.remove(best);
+            *file_counts
+                .entry((d.repo.clone(), d.path.clone()))
+                .or_default() += 1;
+            out.push(d);
+        }
+        out
+    }
+
+    /// One Searcher serves filtering, matching and hit metadata for the whole query.
+    pub fn search(&self, input: &QueryInput) -> Result<SearchResult, String> {
+        if input.repos.is_empty() {
+            return Ok(SearchResult {
+                docs: Vec::new(),
+                glossary_only: false,
+            });
+        }
+        if let QueryMatcher::Words(w) = &input.matcher {
+            let strict = self.search_words(input, &w.concepts, w.phrase.as_deref())?;
+            if !strict.is_empty() {
+                return Ok(SearchResult {
+                    docs: strict,
+                    glossary_only: false,
+                });
+            }
+            if w.glossary_concepts.is_empty() {
+                return Ok(SearchResult {
+                    docs: Vec::new(),
+                    glossary_only: false,
+                });
+            }
+            let docs = self.search_words(input, &w.glossary_concepts, None)?;
+            return Ok(SearchResult {
+                docs,
+                glossary_only: true,
+            });
+        }
+        let Some(q) = self.basic_query(input) else {
+            return Ok(SearchResult {
+                docs: Vec::new(),
+                glossary_only: false,
+            });
+        };
+        let definition = match &input.matcher {
+            QueryMatcher::Definition(q) => Some(q),
+            _ => None,
+        };
+        let top = self
+            .searcher
+            .search(
+                q.as_ref(),
                 &TopDocs::with_limit(gitfar_proto::SEARCH_CANDIDATE_POOL).order_by_score(),
             )
             .map_err(|e| e.to_string())?;
@@ -897,6 +1168,7 @@ impl Snapshot {
                 symbol: definition.and(stored_symbol),
                 snippet: text_of(&doc, self.f.snippet).unwrap_or_default(),
                 score,
+                is_test,
                 exact,
             });
         }
@@ -915,7 +1187,10 @@ impl Snapshot {
                 .then_with(|| a.path.cmp(&b.path))
                 .then_with(|| a.start_line.cmp(&b.start_line))
         });
-        Ok(hits)
+        Ok(SearchResult {
+            docs: hits,
+            glossary_only: false,
+        })
     }
 }
 

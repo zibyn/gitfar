@@ -157,9 +157,9 @@ async fn token_hit_reads_back_at_its_own_commit() {
         .collect();
     assert_eq!(lower_repos, repos);
 
-    // A substring of a longer identifier is not a full word.
+    // A substring of a longer identifier is not a full word in token mode.
     let partial = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "0042_00_07"}))
+        .search_ok(GOOD_TOKEN, json!({"query": "0042_00_07", "mode": "token"}))
         .await;
     assert_eq!(partial["hits"], json!([]), "{partial}");
 }
@@ -214,24 +214,32 @@ async fn hidden_hits_do_not_consume_the_pool() {
     // Sanity: the hidden repo is searchable and its >80 short, high-scoring segments fill the
     // candidate pool when no token scope narrows the corpus.
     let all = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "needle", "k": 80}))
+        .search_ok(
+            GOOD_TOKEN,
+            json!({"query": "needle", "mode": "token", "k": 80}),
+        )
         .await;
     let all_hits = all["hits"].as_array().unwrap();
     assert_eq!(all_hits.len(), 80, "{all}");
     assert!(all_hits.iter().all(|h| h["repo"] == HIDDEN), "{all}");
 
     // Default k is 8; an explicit repo filter is also applied before the pool is cut.
-    let default = fx.search_ok(GOOD_TOKEN, json!({"query": "needle"})).await;
+    let default = fx
+        .search_ok(GOOD_TOKEN, json!({"query": "needle", "mode": "token"}))
+        .await;
     assert_eq!(default["hits"].as_array().unwrap().len(), 8, "{default}");
     let explicit = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "needle", "repos": [VISIBLE]}))
+        .search_ok(
+            GOOD_TOKEN,
+            json!({"query": "needle", "mode": "token", "repos": [VISIBLE]}),
+        )
         .await;
     assert_eq!(explicit["hits"].as_array().unwrap().len(), 1, "{explicit}");
     assert_eq!(explicit["hits"][0]["repo"], VISIBLE, "{explicit}");
 
     // The scoped token must not see hidden documents, and they must not consume its pool.
     let r = fx
-        .search_ok(VISIBLE_TOKEN, json!({"query": "needle"}))
+        .search_ok(VISIBLE_TOKEN, json!({"query": "needle", "mode": "token"}))
         .await;
     let hits = r["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "{r}");
@@ -244,7 +252,9 @@ async fn hidden_hits_do_not_consume_the_pool() {
     );
 
     // An empty authorized target set stays empty instead of widening to the global index.
-    let none = fx.search_ok(EMPTY_TOKEN, json!({"query": "needle"})).await;
+    let none = fx
+        .search_ok(EMPTY_TOKEN, json!({"query": "needle", "mode": "token"}))
+        .await;
     assert_eq!(none["hits"], json!([]), "{none}");
     assert_eq!(none["diagnostics"]["coverage"], "ready", "{none}");
     let none_shown = none.to_string();
@@ -253,14 +263,21 @@ async fn hidden_hits_do_not_consume_the_pool() {
 
     // Explicit unauthorized, unlisted and nonexistent repos all get the same not_found body.
     let (status_hidden, denied) = fx
-        .search(VISIBLE_TOKEN, json!({"query": "needle", "repos": [HIDDEN]}))
+        .search(
+            VISIBLE_TOKEN,
+            json!({"query": "needle", "mode": "token", "repos": [HIDDEN]}),
+        )
         .await;
     assert_eq!(status_hidden, axum::http::StatusCode::NOT_FOUND, "{denied}");
     assert_eq!(denied["error"]["code"], "not_found", "{denied}");
     let (status_missing, missing) = fx
         .search(
             VISIBLE_TOKEN,
-            json!({"query": "needle", "repos": ["example.com/acme/missing"]}),
+            json!({
+                "query": "needle",
+                "mode": "token",
+                "repos": ["example.com/acme/missing"]
+            }),
         )
         .await;
     assert_eq!(status_missing, status_hidden);
@@ -270,7 +287,10 @@ async fn hidden_hits_do_not_consume_the_pool() {
     );
     assert!(!denied.to_string().contains(HIDDEN), "{denied}");
     let (status_unlisted, unlisted) = fx
-        .search(GOOD_TOKEN, json!({"query": "needle", "repos": [UNLISTED]}))
+        .search(
+            GOOD_TOKEN,
+            json!({"query": "needle", "mode": "token", "repos": [UNLISTED]}),
+        )
         .await;
     assert_eq!(
         status_unlisted,
@@ -785,8 +805,8 @@ async fn strict_request_validation_and_output_budget() {
         json!({"query": "BUDGETWORD", "cursor": "eyJ2IjoxfQ"}),
         json!({"query": "BUDGETWORD", "rev": "HEAD"}),
         json!({"query": "BUDGETWORD", "bogus": true}),
-        json!({"query": "BUDGETWORD", "mode": "words"}),
-        json!({"query": "BUDGETWORD", "mode": "auto"}),
+        json!({"query": "BUDGETWORD", "mode": "bogus"}),
+        json!({"query": "BUDGETWORD", "mode": "literal"}),
         json!({"query": "BUDGETWORD", "path_prefix": "/abs"}),
         json!({"query": "BUDGETWORD", "path_prefix": "../up"}),
         json!({"query": "BUDGETWORD", "path_prefix": "src//a"}),

@@ -37,6 +37,11 @@ negative_cache_ttl = "5m"
 [search]
 repos = []
 
+# Optional business glossary for `words`/`auto` queries: primary code word -> aliases in a
+# question. Applied at query time, so changing aliases does not reindex repositories.
+# [search.glossary]
+# word = ["alias"]
+
 # Credential for private repos under a prefix: literal | env:VAR | file:/path
 # [[credentials]]
 # prefix = "github.com/acme"

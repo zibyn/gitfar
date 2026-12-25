@@ -58,6 +58,7 @@ pub struct ConfigSpec {
     pub denylist: Vec<String>,
     pub warm_list: Vec<String>,
     pub search_repos: Option<Vec<String>>,
+    pub glossary: BTreeMap<String, Vec<String>>,
     pub tokens: Vec<TokenSpec>,
     pub extra: String,
 }
@@ -69,6 +70,7 @@ impl ConfigSpec {
             denylist: Vec::new(),
             warm_list: warm_list.iter().map(|s| s.to_string()).collect(),
             search_repos: None,
+            glossary: BTreeMap::new(),
             tokens: vec![TokenSpec::global()],
             extra: String::new(),
         }
@@ -76,6 +78,14 @@ impl ConfigSpec {
 
     pub fn search_repos(mut self, repos: Option<&[&str]>) -> Self {
         self.search_repos = repos.map(|r| r.iter().map(|s| s.to_string()).collect());
+        self
+    }
+
+    pub fn glossary(mut self, entries: &[(&str, &[&str])]) -> Self {
+        self.glossary = entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
+            .collect();
         self
     }
 
@@ -389,6 +399,15 @@ fn render_config(cache_dir: &Path, spec: &ConfigSpec) -> String {
     }
     if let Some(repos) = &spec.search_repos {
         out += &format!("[search]\nrepos = [{}]\n", list(repos));
+    }
+    if !spec.glossary.is_empty() {
+        if spec.search_repos.is_none() {
+            out += "[search]\n";
+        }
+        out += "[search.glossary]\n";
+        for (word, aliases) in &spec.glossary {
+            out += &format!("{word:?} = [{}]\n", list(aliases));
+        }
     }
     for t in &spec.tokens {
         out += &format!("[[client_tokens]]\nid = {:?}\nhash = {:?}\n", t.id, t.hash);

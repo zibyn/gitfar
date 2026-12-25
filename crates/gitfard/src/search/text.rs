@@ -10,7 +10,7 @@ pub const MAX_LINE_CHARS: usize = 3200;
 pub const MAX_SEGMENT_LINES: usize = 80;
 pub const MAX_SEGMENT_CHARS: usize = 3200;
 /// Stored in every repo state document; a change forces whole-repo replacement.
-pub const RULES: &str = "definitions-v3";
+pub const RULES: &str = "words-v4";
 
 /// Anything that is not a plain identifier segment cannot name a definition owner.
 fn is_identifier(value: &str) -> bool {
@@ -322,6 +322,169 @@ pub fn query_tokens(query: &str) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+fn is_han(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F
+    )
+}
+
+/// One raw identifier or Han run: a full word (non-Han only) plus ordered subwords.
+struct WordChunk {
+    full: Option<String>,
+    subwords: Vec<String>,
+    han: bool,
+}
+
+/// Splits an identifier on camel-case, letter/digit and underscore boundaries. Acronyms stay
+/// whole (`HTTPClient` -> `http client`) and digits are kept (`V2` -> `v 2`).
+fn split_identifier(segment: &str) -> Vec<String> {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|j| chars[j]);
+        let next = chars.get(i + 1);
+        let boundary = match prev {
+            Some(p) => {
+                (p.is_lowercase() && c.is_uppercase())
+                    || (!p.is_numeric() && c.is_numeric())
+                    || (p.is_numeric() && !c.is_numeric())
+                    || (p.is_uppercase()
+                        && c.is_uppercase()
+                        && next.is_some_and(|n| n.is_lowercase()))
+            }
+            None => false,
+        };
+        if boundary && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.extend(c.to_lowercase());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn word_chunks(text: &str) -> Vec<WordChunk> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if is_han(c) {
+            let start = i;
+            while i < chars.len() && is_han(chars[i]) {
+                i += 1;
+            }
+            let run = &chars[start..i];
+            let mut subwords = Vec::new();
+            if run.len() == 1 {
+                subwords.push(run[0].to_string());
+            } else {
+                for pair in run.windows(2) {
+                    subwords.push(pair.iter().collect());
+                }
+            }
+            out.push(WordChunk {
+                full: None,
+                subwords,
+                han: true,
+            });
+        } else if c.is_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len()
+                && !is_han(chars[i])
+                && (chars[i].is_alphanumeric() || chars[i] == '_')
+            {
+                i += 1;
+            }
+            let raw: String = chars[start..i].iter().collect();
+            let full = raw.to_lowercase();
+            let mut subwords = Vec::new();
+            for segment in raw.split('_') {
+                if !segment.is_empty() {
+                    subwords.extend(split_identifier(segment));
+                }
+            }
+            if subwords.is_empty() {
+                subwords.push(full.clone());
+            }
+            out.push(WordChunk {
+                full: Some(full),
+                subwords,
+                han: false,
+            });
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Index text for the words fields: full words and ordered subwords (Han runs contribute
+/// adjacent bigrams), joined by spaces for the built-in whitespace tokenizer. Positions follow
+/// the order here, so the name field phrase queries stay aligned with query-time subwords.
+pub fn words_index_text(text: &str) -> String {
+    let mut out = Vec::new();
+    for chunk in word_chunks(text) {
+        if chunk.han {
+            out.extend(chunk.subwords);
+            continue;
+        }
+        let Some(full) = chunk.full else {
+            continue;
+        };
+        let single = chunk.subwords.len() == 1 && chunk.subwords[0] == full;
+        out.push(full);
+        if !single {
+            out.extend(chunk.subwords);
+        }
+    }
+    out.join(" ")
+}
+
+/// Query/index terms for `words`: full words and subwords (including Han bigrams), deduplicated
+/// in first-seen order.
+pub fn word_terms(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for chunk in word_chunks(text) {
+        if chunk.han {
+            for token in chunk.subwords {
+                if seen.insert(token.clone()) {
+                    out.push(token);
+                }
+            }
+            continue;
+        }
+        if let Some(full) = chunk.full {
+            if seen.insert(full.clone()) {
+                out.push(full);
+            }
+        }
+        for token in chunk.subwords {
+            if seen.insert(token.clone()) {
+                out.push(token);
+            }
+        }
+    }
+    out
+}
+
+/// Ordered name subwords for the phrase boost: 2 to 5 unexpanded tokens from non-Han words.
+pub fn phrase_tokens(text: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for chunk in word_chunks(text) {
+        if chunk.han {
+            return None;
+        }
+        out.extend(chunk.subwords);
+    }
+    ((2..=5).contains(&out.len())).then_some(out)
 }
 
 /// Extension-based language names for the first-round languages; anything else is `text`.

@@ -63,23 +63,26 @@ fn search_request_schema_is_strict_and_declares_implemented_modes() {
             "missing {field}: {text}"
         );
     }
-    for implemented in ["token", "definition"] {
+    for implemented in ["token", "definition", "words", "auto"] {
         assert!(
             text.contains(&format!("\"{implemented}\"")),
             "implemented mode missing: {text}"
         );
     }
-    for unimplemented in ["words", "auto", "literal"] {
-        assert!(
-            !text.contains(&format!("\"{unimplemented}\"")),
-            "unimplemented mode declared: {text}"
-        );
-    }
+    assert!(
+        !text.contains("\"literal\""),
+        "unimplemented mode declared: {text}"
+    );
     assert_eq!(
         SearchMode::ALL,
-        &[SearchMode::Token, SearchMode::Definition]
+        &[
+            SearchMode::Token,
+            SearchMode::Definition,
+            SearchMode::Words,
+            SearchMode::Auto
+        ]
     );
-    assert_eq!(SearchMode::default_mode().name(), "token");
+    assert_eq!(SearchMode::default_mode().name(), "auto");
 }
 
 #[test]

@@ -81,22 +81,30 @@ async fn local_head_change_waits_for_reconcile() {
     assert_ne!(first, second);
 
     // A query observes the published view and reports lag; it does not publish the local change.
-    let r = fx.search_ok(GOOD_TOKEN, json!({"query": "OLD_WORD"})).await;
+    let r = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "OLD_WORD"}))
+        .await;
     assert_eq!(r["diagnostics"]["coverage"], "partial", "{r}");
     let hits = r["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "{r}");
     assert_eq!(hits[0]["resolved_commit"], first, "{r}");
-    let r = fx.search_ok(GOOD_TOKEN, json!({"query": "NEW_WORD"})).await;
+    let r = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "NEW_WORD"}))
+        .await;
     assert_eq!(r["hits"], json!([]), "{r}");
 
     // Periodic reconciliation publishes the local head.
     fx.cache.tick(12 * 60).await;
-    let r = fx.search_ok(GOOD_TOKEN, json!({"query": "NEW_WORD"})).await;
+    let r = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "NEW_WORD"}))
+        .await;
     assert_eq!(r["diagnostics"]["coverage"], "ready", "{r}");
     let hits = r["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "{r}");
     assert_eq!(hits[0]["resolved_commit"], second, "{r}");
-    let old = fx.search_ok(GOOD_TOKEN, json!({"query": "OLD_WORD"})).await;
+    let old = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "OLD_WORD"}))
+        .await;
     assert_eq!(old["hits"], json!([]), "{old}");
 }
 
@@ -120,7 +128,7 @@ async fn unchanged_hit_follows_published_commit() {
     let first = fx.sha(ALPHA).to_owned();
 
     let keep = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "KEEP_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "KEEP_WORD"}))
         .await;
     let hits = keep["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "{keep}");
@@ -143,7 +151,7 @@ async fn unchanged_hit_follows_published_commit() {
 
     // The unchanged file still matches and now points at the newly resolved commit.
     let keep = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "KEEP_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "KEEP_WORD"}))
         .await;
     assert_eq!(keep["diagnostics"]["coverage"], "ready", "{keep}");
     let hits = keep["hits"].as_array().unwrap();
@@ -168,11 +176,13 @@ async fn unchanged_hit_follows_published_commit() {
 
     // The changed file's old segments are gone and the new ones are searchable at the new commit.
     let old = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "CHANGE_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "CHANGE_WORD"}))
         .await;
     assert_eq!(old["hits"], json!([]), "{old}");
     assert_eq!(old["diagnostics"]["coverage"], "ready", "{old}");
-    let new = fx.search_ok(GOOD_TOKEN, json!({"query": "NEW_WORD"})).await;
+    let new = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "NEW_WORD"}))
+        .await;
     let hits = new["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "{new}");
     assert_eq!(hits[0]["path"], "src/change.rs", "{new}");
@@ -191,7 +201,9 @@ async fn unchanged_hit_follows_published_commit() {
         .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{listing}");
     for word in ["KEEP_WORD", "NEW_WORD"] {
-        let r = fx.search_ok(GOOD_TOKEN, json!({"query": word})).await;
+        let r = fx
+            .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": word}))
+            .await;
         assert_eq!(r["diagnostics"]["coverage"], "ready", "{word}: {r}");
         let hits = r["hits"].as_array().unwrap();
         assert_eq!(hits.len(), 1, "{word}: {r}");
@@ -269,7 +281,7 @@ async fn rename_and_empty_tree_remove_old_hits() {
     let beta_first = fx.sha(BETA).to_owned();
 
     let r = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "RENAME_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "RENAME_WORD"}))
         .await;
     assert_eq!(r["hits"].as_array().unwrap().len(), 2, "{r}");
 
@@ -290,7 +302,7 @@ async fn rename_and_empty_tree_remove_old_hits() {
     assert_eq!(status, axum::http::StatusCode::OK, "{listing}");
 
     let r = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "RENAME_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "RENAME_WORD"}))
         .await;
     assert_eq!(r["diagnostics"]["coverage"], "ready", "{r}");
     let coords: std::collections::BTreeSet<(&str, &str, &str)> = r["hits"]
@@ -343,7 +355,10 @@ async fn rename_and_empty_tree_remove_old_hits() {
 
     for word in ["DELETE_WORD", "BIN_WORD", "BIG_WORD", "TYPE_WORD"] {
         let r = fx
-            .search_ok(GOOD_TOKEN, json!({"query": word, "repos": [ALPHA]}))
+            .search_ok(
+                GOOD_TOKEN,
+                json!({"mode": "token", "query": word, "repos": [ALPHA]}),
+            )
             .await;
         assert_eq!(r["hits"], json!([]), "{word} must lose old segments: {r}");
         assert_eq!(r["diagnostics"]["coverage"], "ready", "{word}: {r}");
@@ -368,7 +383,7 @@ async fn rename_and_empty_tree_remove_old_hits() {
     let r = fx
         .search_ok(
             GOOD_TOKEN,
-            json!({"query": "RENAME_WORD", "repos": [ALPHA]}),
+            json!({"mode": "token", "query": "RENAME_WORD", "repos": [ALPHA]}),
         )
         .await;
     assert_eq!(r["hits"], json!([]), "{r}");
@@ -377,7 +392,10 @@ async fn rename_and_empty_tree_remove_old_hits() {
         "marker must advance to the empty tree: {r}"
     );
     let r = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "RENAME_WORD", "repos": [BETA]}))
+        .search_ok(
+            GOOD_TOKEN,
+            json!({"mode": "token", "query": "RENAME_WORD", "repos": [BETA]}),
+        )
         .await;
     assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
     assert_eq!(r["hits"][0]["resolved_commit"], beta_first, "{r}");
@@ -409,7 +427,9 @@ async fn failed_update_keeps_last_readable_commit() {
     let mut fx = Fixture::new(repos, spec);
     fx.warm(GOOD_TOKEN, ALPHA).await;
     let first = fx.sha(ALPHA).to_owned();
-    let before = fx.search_ok(GOOD_TOKEN, json!({"query": "OLD_WORD"})).await;
+    let before = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "OLD_WORD"}))
+        .await;
     assert_eq!(before["hits"][0]["resolved_commit"], first, "{before}");
 
     // Make fetched objects loose so we can inject a real filesystem read failure on the target
@@ -452,7 +472,9 @@ async fn failed_update_keeps_last_readable_commit() {
 
     // Periodic reconcile fails to read the target blob, so the old readable commit stays live.
     fx.cache.tick(12 * 60).await;
-    let old = fx.search_ok(GOOD_TOKEN, json!({"query": "OLD_WORD"})).await;
+    let old = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "OLD_WORD"}))
+        .await;
     assert_eq!(old["diagnostics"]["coverage"], "partial", "{old}");
     let hits = old["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "{old}");
@@ -470,14 +492,18 @@ async fn failed_update_keeps_last_readable_commit() {
         read_text_lines(&read),
         fx.upstream_lines(ALPHA, &first, "src/lib.rs")
     );
-    let missing = fx.search_ok(GOOD_TOKEN, json!({"query": "NEW_WORD"})).await;
+    let missing = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "NEW_WORD"}))
+        .await;
     assert_eq!(missing["hits"], json!([]), "{missing}");
     assert_eq!(missing["diagnostics"]["coverage"], "partial", "{missing}");
 
     // Recovery publishes the new commit; HTTP search and read match Git at that commit.
     fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o644)).unwrap();
     fx.cache.tick(12 * 60).await;
-    let new = fx.search_ok(GOOD_TOKEN, json!({"query": "NEW_WORD"})).await;
+    let new = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "NEW_WORD"}))
+        .await;
     assert_eq!(new["diagnostics"]["coverage"], "ready", "{new}");
     let hits = new["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "{new}");
@@ -487,7 +513,9 @@ async fn failed_update_keeps_last_readable_commit() {
         fx.upstream_lines(ALPHA, &second, "src/lib.rs").join(""),
         "{new}"
     );
-    let gone = fx.search_ok(GOOD_TOKEN, json!({"query": "OLD_WORD"})).await;
+    let gone = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "OLD_WORD"}))
+        .await;
     assert_eq!(gone["hits"], json!([]), "{gone}");
     let (status, read) = fx
         .read(GOOD_TOKEN, ALPHA, &second, "src/lib.rs", Some(1), Some(1))
@@ -502,7 +530,9 @@ async fn failed_update_keeps_last_readable_commit() {
     // the current access is verified.
     let fx = fx.reopen_cache().await;
     fx.warm(GOOD_TOKEN, ALPHA).await;
-    let r = fx.search_ok(GOOD_TOKEN, json!({"query": "NEW_WORD"})).await;
+    let r = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "NEW_WORD"}))
+        .await;
     assert_eq!(r["diagnostics"]["coverage"], "ready", "{r}");
     let hits = r["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "{r}");
@@ -561,33 +591,39 @@ async fn failed_write_rolls_back_batch_and_recovers() {
 
     // The old snapshot remains fully readable and the repo is reported as lagging.
     let keep = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "KEEP_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "KEEP_WORD"}))
         .await;
     assert_eq!(keep["diagnostics"]["coverage"], "partial", "{keep}");
     assert_eq!(keep["hits"].as_array().unwrap().len(), 1, "{keep}");
     assert_eq!(keep["hits"][0]["resolved_commit"], first, "{keep}");
     let removed = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "REMOVE_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "REMOVE_WORD"}))
         .await;
     assert_eq!(removed["hits"].as_array().unwrap().len(), 1, "{removed}");
     assert_eq!(removed["hits"][0]["resolved_commit"], first, "{removed}");
-    let new = fx.search_ok(GOOD_TOKEN, json!({"query": "NEW_WORD"})).await;
+    let new = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "NEW_WORD"}))
+        .await;
     assert_eq!(new["hits"], json!([]), "{new}");
 
     // Once writes are possible again, the batch publishes atomically.
     fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o755)).unwrap();
     fx.cache.tick(12 * 60).await;
     let r = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "KEEP_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "KEEP_WORD"}))
         .await;
     assert_eq!(r["diagnostics"]["coverage"], "ready", "{r}");
     assert_eq!(r["hits"][0]["resolved_commit"], second, "{r}");
     for word in ["REMOVE_WORD", "CHANGE_WORD"] {
-        let r = fx.search_ok(GOOD_TOKEN, json!({"query": word})).await;
+        let r = fx
+            .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": word}))
+            .await;
         assert_eq!(r["hits"], json!([]), "{word}: {r}");
         assert_eq!(r["diagnostics"]["coverage"], "ready", "{word}: {r}");
     }
-    let new = fx.search_ok(GOOD_TOKEN, json!({"query": "NEW_WORD"})).await;
+    let new = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "NEW_WORD"}))
+        .await;
     assert_eq!(new["hits"].as_array().unwrap().len(), 1, "{new}");
     assert_eq!(new["hits"][0]["resolved_commit"], second, "{new}");
 }
@@ -671,19 +707,25 @@ async fn missing_baseline_rebuilds_and_unreadable_old_commit_is_hidden() {
     assert!(!old.success(), "published baseline was not pruned: {first}");
 
     // The old commit is no longer readable, so its hits are hidden before reconciliation.
-    let r = fx.search_ok(GOOD_TOKEN, json!({"query": "OLD_WORD"})).await;
+    let r = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "OLD_WORD"}))
+        .await;
     assert_eq!(r["hits"], json!([]), "{r}");
     assert_eq!(r["diagnostics"]["coverage"], "not_ready", "{r}");
 
     // With the baseline gone, reconciliation rebuilds the whole repo at the new commit.
     fx.cache.tick(12 * 60).await;
-    let r = fx.search_ok(GOOD_TOKEN, json!({"query": "NEW_WORD"})).await;
+    let r = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "NEW_WORD"}))
+        .await;
     assert_eq!(r["diagnostics"]["coverage"], "ready", "{r}");
     let hits = r["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "{r}");
     assert_eq!(hits[0]["path"], "src/new.rs", "{r}");
     assert_eq!(hits[0]["resolved_commit"], second, "{r}");
-    let r = fx.search_ok(GOOD_TOKEN, json!({"query": "OLD_WORD"})).await;
+    let r = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "OLD_WORD"}))
+        .await;
     assert_eq!(r["hits"], json!([]), "{r}");
     assert_eq!(r["diagnostics"]["coverage"], "ready", "{r}");
 }
@@ -720,12 +762,16 @@ async fn stale_forced_and_renamed_heads_converge() {
             .await;
         assert_eq!(status, axum::http::StatusCode::OK, "{listing}");
     }
-    let r = fx.search_ok(GOOD_TOKEN, json!({"query": "V3_WORD"})).await;
+    let r = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "V3_WORD"}))
+        .await;
     assert_eq!(r["diagnostics"]["coverage"], "ready", "{r}");
     assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
     assert_eq!(r["hits"][0]["resolved_commit"], third, "{r}");
     for old in ["V1_WORD", "V2_WORD"] {
-        let r = fx.search_ok(GOOD_TOKEN, json!({"query": old})).await;
+        let r = fx
+            .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": old}))
+            .await;
         assert_eq!(r["hits"], json!([]), "{old}: {r}");
     }
 
@@ -771,13 +817,15 @@ async fn stale_forced_and_renamed_heads_converge() {
         .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{listing}");
     let r = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "FORCE_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "FORCE_WORD"}))
         .await;
     assert_eq!(r["diagnostics"]["coverage"], "ready", "{r}");
     assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
     assert_eq!(r["hits"][0]["resolved_commit"], fourth, "{r}");
     assert_eq!(r["hits"][0]["path"], "src/force.rs", "{r}");
-    let r = fx.search_ok(GOOD_TOKEN, json!({"query": "V3_WORD"})).await;
+    let r = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "V3_WORD"}))
+        .await;
     assert_eq!(r["hits"], json!([]), "{r}");
 
     // Rename the upstream default branch and advance it on the new branch.
@@ -820,13 +868,16 @@ async fn stale_forced_and_renamed_heads_converge() {
         .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{listing}");
     let r = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "RENAMED_WORD"}))
+        .search_ok(
+            GOOD_TOKEN,
+            json!({"mode": "token", "query": "RENAMED_WORD"}),
+        )
         .await;
     assert_eq!(r["diagnostics"]["coverage"], "ready", "{r}");
     assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
     assert_eq!(r["hits"][0]["resolved_commit"], fifth, "{r}");
     let r = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "FORCE_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "FORCE_WORD"}))
         .await;
     assert_eq!(r["hits"], json!([]), "{r}");
 }
@@ -866,7 +917,7 @@ exec git "$@"
     let fx = Fixture::new_with_git(repos, spec, &wrapper);
     fx.warm(GOOD_TOKEN, ALPHA).await;
     let before = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "AUTH_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "AUTH_WORD"}))
         .await;
     assert_eq!(before["hits"].as_array().unwrap().len(), 1, "{before}");
 
@@ -876,14 +927,17 @@ exec git "$@"
 
     // Implicit searches omit the unavailable repo and disclose only coverage.
     let r = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "AUTH_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "AUTH_WORD"}))
         .await;
     assert_eq!(r["hits"], json!([]), "{r}");
     assert_eq!(r["diagnostics"]["coverage"], "not_ready", "{r}");
 
     // An explicitly authorised target reports upstream_unavailable.
     let (status, denied) = fx
-        .search(GOOD_TOKEN, json!({"query": "AUTH_WORD", "repos": [ALPHA]}))
+        .search(
+            GOOD_TOKEN,
+            json!({"mode": "token", "query": "AUTH_WORD", "repos": [ALPHA]}),
+        )
         .await;
     assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY, "{denied}");
     assert_eq!(denied["error"]["code"], "upstream_unavailable", "{denied}");
@@ -892,7 +946,7 @@ exec git "$@"
     std::fs::remove_file(&revoked).unwrap();
     fx.cache.refresh(ALPHA, None).await;
     let r = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "AUTH_WORD"}))
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "AUTH_WORD"}))
         .await;
     assert_eq!(r["diagnostics"]["coverage"], "ready", "{r}");
     assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
@@ -933,10 +987,14 @@ async fn removed_list_and_missing_repo_delete_index_documents() {
     fx.cache.search_index().wait_idle().await;
     assert_eq!(documents_for(&fx.cache_dir, ALPHA), 0);
     assert_eq!(documents_for(&fx.cache_dir, BETA), 2);
-    let r = fx.search_ok(GOOD_TOKEN, json!({"query": "B_WORD"})).await;
+    let r = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "B_WORD"}))
+        .await;
     assert_eq!(r["diagnostics"]["coverage"], "ready", "{r}");
     assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
-    let (status, body) = fx.search(GOOD_TOKEN, json!({"query": "A_WORD"})).await;
+    let (status, body) = fx
+        .search(GOOD_TOKEN, json!({"mode": "token", "query": "A_WORD"}))
+        .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
     assert_eq!(body["hits"], json!([]), "{body}");
 
@@ -945,7 +1003,9 @@ async fn removed_list_and_missing_repo_delete_index_documents() {
     fx.cache.schedule_search_repo(BETA);
     fx.cache.search_index().wait_idle().await;
     assert_eq!(documents_for(&fx.cache_dir, BETA), 0);
-    let r = fx.search_ok(GOOD_TOKEN, json!({"query": "B_WORD"})).await;
+    let r = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "B_WORD"}))
+        .await;
     assert_eq!(r["hits"], json!([]), "{r}");
     assert_eq!(r["diagnostics"]["coverage"], "not_ready", "{r}");
 }
@@ -974,8 +1034,11 @@ async fn concurrent_queries_never_mix_old_segments_with_new_commit() {
     fx.warm(GOOD_TOKEN, ALPHA).await;
     let first = fx.sha(ALPHA).to_owned();
     assert_eq!(
-        fx.search_ok(GOOD_TOKEN, json!({"query": "COMMON_WORD", "k": 80}))
-            .await["hits"]
+        fx.search_ok(
+            GOOD_TOKEN,
+            json!({"mode": "token", "query": "COMMON_WORD", "k": 80})
+        )
+        .await["hits"]
             .as_array()
             .unwrap()
             .len(),
@@ -1000,7 +1063,7 @@ async fn concurrent_queries_never_mix_old_segments_with_new_commit() {
     for _ in 0..16 {
         let (config, cache) = (fx.config.clone(), fx.cache.clone());
         tasks.push(tokio::spawn(async move {
-            let body = json!({"query": "COMMON_WORD", "k": 80}).to_string();
+            let body = json!({"mode": "token", "query": "COMMON_WORD", "k": 80}).to_string();
             let req = Request::builder()
                 .method("POST")
                 .uri("/v2/search_code")
@@ -1043,7 +1106,10 @@ async fn concurrent_queries_never_mix_old_segments_with_new_commit() {
     fx.cache.search_index().wait_idle().await;
     assert!(!seen.is_empty());
     let final_r = fx
-        .search_ok(GOOD_TOKEN, json!({"query": "COMMON_WORD", "k": 80}))
+        .search_ok(
+            GOOD_TOKEN,
+            json!({"mode": "token", "query": "COMMON_WORD", "k": 80}),
+        )
         .await;
     assert_eq!(final_r["diagnostics"]["coverage"], "ready", "{final_r}");
     assert_eq!(final_r["hits"][0]["resolved_commit"], second, "{final_r}");
@@ -1082,23 +1148,31 @@ async fn unreadable_index_keeps_old_view_and_recovers_marker() {
         .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{listing}");
 
-    let old = fx.search_ok(GOOD_TOKEN, json!({"query": "AA_WORD"})).await;
+    let old = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "AA_WORD"}))
+        .await;
     assert_eq!(old["diagnostics"]["coverage"], "partial", "{old}");
     assert_eq!(old["hits"][0]["resolved_commit"], first, "{old}");
-    let keep = fx.search_ok(GOOD_TOKEN, json!({"query": "BB_WORD"})).await;
+    let keep = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "BB_WORD"}))
+        .await;
     assert_eq!(keep["hits"].as_array().unwrap().len(), 1, "{keep}");
     assert_eq!(keep["hits"][0]["resolved_commit"], first, "{keep}");
 
     fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o755)).unwrap();
     fx.cache.tick(12 * 60).await;
     for (word, path) in [("CC_WORD", "src/a.rs"), ("BB_WORD", "src/b.rs")] {
-        let r = fx.search_ok(GOOD_TOKEN, json!({"query": word})).await;
+        let r = fx
+            .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": word}))
+            .await;
         assert_eq!(r["diagnostics"]["coverage"], "ready", "{word}: {r}");
         let hits = r["hits"].as_array().unwrap();
         assert_eq!(hits.len(), 1, "{word}: {r}");
         assert_eq!(hits[0]["path"], path, "{word}: {r}");
         assert_eq!(hits[0]["resolved_commit"], second, "{word}: {r}");
     }
-    let gone = fx.search_ok(GOOD_TOKEN, json!({"query": "AA_WORD"})).await;
+    let gone = fx
+        .search_ok(GOOD_TOKEN, json!({"mode": "token", "query": "AA_WORD"}))
+        .await;
     assert_eq!(gone["hits"], json!([]), "{gone}");
 }

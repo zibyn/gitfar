@@ -117,6 +117,42 @@ async fn search_code(
             }))
             .into_response()
         }
+        "auto-fallback" => Json(json!({
+            "hits": [{
+                "repo": "example.com/acme/alpha",
+                "resolved_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "path": "src/a.rs",
+                "start_line": 1,
+                "end_line": 1,
+                "lang": "rust",
+                "symbol": null,
+                "snippet": "fn a() {}\n"
+            }],
+            "diagnostics": {
+                "route": "words",
+                "warnings": ["auto_fallback"],
+                "coverage": "ready"
+            }
+        }))
+        .into_response(),
+        "glossary-only" => Json(json!({
+            "hits": [{
+                "repo": "example.com/acme/beta",
+                "resolved_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "path": "src/b.rs",
+                "start_line": 1,
+                "end_line": 1,
+                "lang": "rust",
+                "symbol": null,
+                "snippet": "fn b() {}\n"
+            }],
+            "diagnostics": {
+                "route": "words",
+                "warnings": ["glossary_concepts_only"],
+                "coverage": "ready"
+            }
+        }))
+        .into_response(),
         _ => Json(json!({
             "hits": [
                 {
@@ -659,7 +695,7 @@ fn search_flags_map_to_shared_request_and_reject_rev_or_cursor() {
     for args in [
         &["search", "q", "--rev", "main"][..],
         &["search", "q", "--cursor", "CUR"],
-        &["search", "q", "--mode", "words"],
+        &["search", "q", "--mode", "literal"],
         &["search", "q", "--prefer", "bogus"],
     ] {
         let o = s.run(args);
@@ -669,6 +705,41 @@ fn search_flags_map_to_shared_request_and_reject_rev_or_cursor() {
         s.seen.hits.load(Ordering::SeqCst),
         before,
         "usage errors must not reach the server"
+    );
+
+    for mode in ["words", "auto"] {
+        let o = s.run(&["search", "q", "--mode", mode]);
+        assert_eq!(o.status.code(), Some(0), "{mode}: {}", stderr(&o));
+        assert_eq!(s.last_body().1["mode"], mode);
+    }
+}
+
+#[test]
+fn search_displays_actual_route_and_fallback_warnings() {
+    let s = Stub::start();
+    let o = s.run(&["search", "auto-fallback"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let diagnostics = stderr(&o);
+    assert!(diagnostics.contains("route=words"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("warnings=auto_fallback"),
+        "{diagnostics}"
+    );
+    assert!(stdout(&o).contains("src/a.rs"), "{}", stdout(&o));
+
+    let o = s.run(&["--json", "search", "auto-fallback"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["diagnostics"]["route"], "words");
+    assert_eq!(v["diagnostics"]["warnings"], json!(["auto_fallback"]));
+
+    let o = s.run(&["search", "glossary-only"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let diagnostics = stderr(&o);
+    assert!(diagnostics.contains("route=words"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("warnings=glossary_concepts_only"),
+        "{diagnostics}"
     );
 }
 
