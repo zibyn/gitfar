@@ -14,7 +14,7 @@ pub(super) fn run(
     params: ReadParams,
     next_line: u32,
 ) -> Result<ReadResponse, ErrorBody> {
-    let start = params.start_line.unwrap_or(1);
+    let start = params.start_line_or_default();
     // `next_line` comes from an untrusted cursor.
     if start == 0 || next_line == 0 || params.end_line.is_some_and(|e| e < start) {
         return Err(invalid("need 1 <= start_line <= end_line"));
