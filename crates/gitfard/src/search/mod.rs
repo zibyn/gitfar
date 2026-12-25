@@ -271,6 +271,16 @@ impl Search {
     /// Synchronous admin status computation; callers on the async path wrap it in
     /// `spawn_blocking` because it walks index directories and reads Git heads.
     pub fn status(&self, cache: &Arc<RepoCache>) -> SearchStatus {
+        self.status_inner(cache, None).0
+    }
+
+    /// Status plus the per-target classification from the same scan, reused by `eval_summary`
+    /// when its rule view matches the configured one.
+    fn status_inner(
+        &self,
+        cache: &Arc<RepoCache>,
+        supplied_summary: Option<&index::IndexSummary>,
+    ) -> (SearchStatus, BTreeMap<String, RepoIndexState>, bool) {
         let cfg = cache.config();
         let expected_rules = text::rules(cfg.search.trigrams);
         let enabled = cfg.search.is_enabled();
@@ -295,56 +305,61 @@ impl Search {
         let mut indexed_repos = 0usize;
         let mut lagging_repos = 0usize;
         let mut excluded = BTreeMap::new();
+        let mut target_states = BTreeMap::new();
+        let mut all_targets_ready = false;
         if enabled {
             let targets = enabled_repos(&cfg);
-            if let Some(snap) = &snap {
-                match snap.summary() {
-                    Ok(summary) => {
-                        excluded = summary.skipped;
-                        let states = summary.repo_states;
+            let has_snapshot = snap.is_some() || supplied_summary.is_some();
+            if has_snapshot {
+                let computed = if supplied_summary.is_none() {
+                    snap.as_ref().map(|snap| snap.summary())
+                } else {
+                    None
+                };
+                let summary = supplied_summary
+                    .or_else(|| computed.as_ref().and_then(|res| res.as_ref().ok()));
+                match summary {
+                    Some(summary) => {
+                        excluded = summary.skipped.clone();
+                        let states = &summary.repo_states;
                         indexed_repos = states.len();
+                        let mut ready_all = true;
                         for url in &targets {
                             let cred = authorize(&cfg, None, url).ok().flatten();
                             let path = cache.path(url);
                             let ready =
                                 path.exists() && cache.readiness(url, cred) == Readiness::Ready;
-                            if !ready {
-                                lagging_repos += 1;
-                                continue;
-                            }
-                            let current = match states.get(url) {
-                                Some(st)
-                                    if st.rules == expected_rules
-                                        && index::commit_readable(&path, &st.commit) =>
-                                {
-                                    index::local_head(&path)
-                                        .ok()
-                                        .is_some_and(|h| same_commit(h, &st.commit))
-                                }
-                                _ => false,
+                            let view = if ready {
+                                inspect_repo_index_state(&path, states.get(url), expected_rules)
+                            } else {
+                                ready_all = false;
+                                RepoIndexState::Unavailable
                             };
-                            if !current {
+                            if view != RepoIndexState::Current {
                                 lagging_repos += 1;
                             }
+                            target_states.insert(url.clone(), view);
                         }
+                        all_targets_ready = ready_all;
                         for url in states.keys() {
                             if !targets.contains(url) {
                                 lagging_repos += 1;
                             }
                         }
                     }
-                    Err(_) => {
+                    None => {
                         lagging_repos = targets.len().max(1);
                     }
                 }
             }
         }
 
+        let snap_missing = snap.is_none() && supplied_summary.is_none();
         let state = if !enabled {
             "disabled"
         } else if paused_reason.is_some() {
             "paused"
-        } else if building_reason.is_some() || snap.is_none() {
+        } else if building_reason.is_some() || snap_missing {
             "building"
         } else if lagging_repos > 0 || last_error.is_some() {
             "lagging"
@@ -368,7 +383,7 @@ impl Search {
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0)
         };
-        SearchStatus {
+        let status = SearchStatus {
             state,
             reason: paused_reason,
             enabled,
@@ -385,7 +400,8 @@ impl Search {
             rollback_available,
             index_bytes,
             excluded,
-        }
+        };
+        (status, target_states, all_targets_ready)
     }
 }
 
@@ -393,12 +409,13 @@ impl Search {
     /// Offline evaluation summary of the active snapshot and configured repository readiness.
     pub fn eval_summary(&self, cache: &Arc<RepoCache>) -> Result<IndexEvaluationSummary, String> {
         let cfg = cache.config();
-        let status = self.status(cache);
         let snap = self
             .snapshot()
             .ok_or_else(|| "no active search snapshot".to_owned())?;
         let summary = snap.summary()?;
         let active_rules = text::rules(snap.has_trigrams()).to_owned();
+        let expected_rules = text::rules(cfg.search.trigrams);
+        let (status, target_states, all_targets_ready) = self.status_inner(cache, Some(&summary));
         let configured = enabled_repos(&cfg);
         let mut files = 0u64;
         let mut segments = 0u64;
@@ -410,29 +427,27 @@ impl Search {
             bytes += st.stats.bytes();
             syntax_fallback_files += st.stats.syntax_fallback_files();
         }
+        let reuse_scan = all_targets_ready && active_rules == expected_rules;
         let mut ready_repos = 0usize;
         let mut lagging_repos = 0usize;
         let mut not_ready_repos = 0usize;
         for url in &configured {
-            let path = cache.path(url);
-            let usable = summary.repo_states.get(url).is_some_and(|st| {
-                st.rules == active_rules && index::commit_readable(&path, &st.commit)
-            });
-            if !usable {
-                not_ready_repos += 1;
-                continue;
-            }
-            let Some(st) = summary.repo_states.get(url) else {
-                not_ready_repos += 1;
-                continue;
-            };
-            let current = index::local_head(&path)
-                .ok()
-                .is_some_and(|head| same_commit(head, &st.commit));
-            if current {
-                ready_repos += 1;
+            let view = if reuse_scan {
+                target_states
+                    .get(url)
+                    .copied()
+                    .unwrap_or(RepoIndexState::Unavailable)
             } else {
-                lagging_repos += 1;
+                inspect_repo_index_state(
+                    &cache.path(url),
+                    summary.repo_states.get(url),
+                    &active_rules,
+                )
+            };
+            match view {
+                RepoIndexState::Current => ready_repos += 1,
+                RepoIndexState::Lagging => lagging_repos += 1,
+                RepoIndexState::Unavailable => not_ready_repos += 1,
             }
         }
         Ok(IndexEvaluationSummary {
@@ -553,6 +568,43 @@ fn same_commit(head: gix::ObjectId, commit: &str) -> bool {
     gix::ObjectId::from_hex(commit.as_bytes()).is_ok_and(|id| head == id)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepoIndexState {
+    /// The indexed commit is readable and local HEAD still points at it.
+    Current,
+    /// The indexed commit is readable but local HEAD has moved on.
+    Lagging,
+    /// No matching marker, or the indexed commit cannot be read locally.
+    Unavailable,
+}
+
+/// Judges a repo's indexed marker against local Git state. A matching local HEAD proves the
+/// indexed commit is readable in the same single open; only a moved or unreadable HEAD needs a
+/// second check of the indexed commit itself.
+fn inspect_repo_index_state(
+    path: &Path,
+    state: Option<&index::RepoState>,
+    expected_rules: &str,
+) -> RepoIndexState {
+    let Some(st) = state else {
+        return RepoIndexState::Unavailable;
+    };
+    if st.rules != expected_rules {
+        return RepoIndexState::Unavailable;
+    }
+    let readable_head = index::local_head(path);
+    if let Ok(head) = &readable_head {
+        if same_commit(*head, &st.commit) {
+            return RepoIndexState::Current;
+        }
+    }
+    if index::commit_readable(path, &st.commit) {
+        RepoIndexState::Lagging
+    } else {
+        RepoIndexState::Unavailable
+    }
+}
+
 fn enabled_keep(cache: &Arc<RepoCache>, cfg: &Config) -> BTreeSet<String> {
     enabled_repos(cfg)
         .into_iter()
@@ -560,9 +612,15 @@ fn enabled_keep(cache: &Arc<RepoCache>, cfg: &Config) -> BTreeSet<String> {
         .collect()
 }
 
-/// Ready enabled repos with their repo read locks held, in canonical URL order.
-async fn collect_ready_items(cache: &Arc<RepoCache>, cfg: &Config) -> Vec<RepoItem> {
-    let mut items = Vec::new();
+/// One enabled, locally ready repository without its read lock held.
+struct ReadyRepo {
+    url: String,
+    path: PathBuf,
+}
+
+/// Enabled ready repos with existing cache paths, in canonical URL order.
+async fn collect_ready_repos(cache: &Arc<RepoCache>, cfg: &Config) -> Vec<ReadyRepo> {
+    let mut repos = Vec::new();
     for url in enabled_repos(cfg) {
         let path = cache.path(&url);
         if !path.exists() {
@@ -574,16 +632,9 @@ async fn collect_ready_items(cache: &Arc<RepoCache>, cfg: &Config) -> Vec<RepoIt
         if cache.readiness(&url, cred) != Readiness::Ready {
             continue;
         }
-        let guard = cache.lock(&url).read_owned().await;
-        if path.exists() {
-            items.push(RepoItem {
-                url,
-                path,
-                _guard: guard,
-            });
-        }
+        repos.push(ReadyRepo { url, path });
     }
-    items
+    repos
 }
 
 /// Checks whether index writes may proceed right now, recording and logging the low-disk reason.
@@ -676,7 +727,7 @@ async fn reconcile_all(cache: &Arc<RepoCache>) {
     }
     match check_compat(cache, &search).await {
         Compat::NeedsRebuild(reason) => {
-            if collect_ready_items(cache, &cfg).await.is_empty() {
+            if collect_ready_repos(cache, &cfg).await.is_empty() {
                 search.note_error("no_ready_repos");
                 return;
             }
@@ -684,7 +735,7 @@ async fn reconcile_all(cache: &Arc<RepoCache>) {
             return;
         }
         Compat::Missing => {
-            if collect_ready_items(cache, &cfg).await.is_empty() {
+            if collect_ready_repos(cache, &cfg).await.is_empty() {
                 return;
             }
             rebuild_index(cache, &search, "initial").await;
@@ -701,7 +752,7 @@ async fn reconcile_all(cache: &Arc<RepoCache>) {
     let cfg = cache.config();
     let limits = writer_limits(&cfg);
     let keep = enabled_keep(cache, &cfg);
-    let items = collect_ready_items(cache, &cfg).await;
+    let repos = collect_ready_repos(cache, &cfg).await;
     let mut changed = false;
     let mut failed = false;
     let mut paused = false;
@@ -723,14 +774,14 @@ async fn reconcile_all(cache: &Arc<RepoCache>) {
         }
     }
     if !paused {
-        for item in items {
+        for repo in repos {
             if cache.disk_low() {
                 search.set_paused(Some("low_disk"));
                 paused = true;
                 break;
             }
-            let url = item.url.clone();
-            match update_item(cache, &search, limits, item).await {
+            let url = repo.url.clone();
+            match update_ready_repo(cache, &search, limits, repo).await {
                 Ok(c) => changed |= c,
                 Err(e) => {
                     failed = true;
@@ -761,7 +812,7 @@ async fn reconcile_repo(cache: &Arc<RepoCache>, url: &str) {
     }
     match check_compat(cache, &search).await {
         Compat::NeedsRebuild(reason) => {
-            if collect_ready_items(cache, &cfg).await.is_empty() {
+            if collect_ready_repos(cache, &cfg).await.is_empty() {
                 search.note_error("no_ready_repos");
                 return;
             }
@@ -769,7 +820,7 @@ async fn reconcile_repo(cache: &Arc<RepoCache>, url: &str) {
             return;
         }
         Compat::Missing => {
-            if collect_ready_items(cache, &cfg).await.is_empty() {
+            if collect_ready_repos(cache, &cfg).await.is_empty() {
                 return;
             }
             rebuild_index(cache, &search, "initial").await;
@@ -943,6 +994,31 @@ async fn delete_index_repo(
     res.map_err(|e| e.to_string())?
 }
 
+/// Takes one repo's read lock just for its local head read and index update, then releases it
+/// before moving on to the next repo.
+async fn update_ready_repo(
+    cache: &Arc<RepoCache>,
+    search: &Search,
+    limits: WriterLimits,
+    repo: ReadyRepo,
+) -> Result<bool, String> {
+    let guard = cache.lock(&repo.url).read_owned().await;
+    if !repo.path.exists() {
+        return Ok(false);
+    }
+    update_item(
+        cache,
+        search,
+        limits,
+        RepoItem {
+            url: repo.url,
+            path: repo.path,
+            _guard: guard,
+        },
+    )
+    .await
+}
+
 async fn update_item(
     cache: &Arc<RepoCache>,
     search: &Search,
@@ -977,15 +1053,12 @@ async fn update_item(
     }
 }
 
-enum Pass {
-    Changed,
-    Validated,
-}
-
 enum RebuildError {
     Paused,
     Other(String),
 }
+
+type RebuildMarkers = (BTreeMap<String, index::RepoState>, Vec<index::SampleChunk>);
 
 impl From<String> for RebuildError {
     fn from(e: String) -> Self {
@@ -1092,33 +1165,77 @@ async fn rebuild_inner(cache: &Arc<RepoCache>, search: &Search) -> Result<(), Re
                 "trigram setting changed during rebuild".to_owned(),
             ));
         }
-        let items = collect_ready_items(cache, &cfg).await;
-        if items.is_empty() {
+        let ready = collect_ready_repos(cache, &cfg).await;
+        if ready.is_empty() {
             ops::discard_build(&build_dir);
             return Err(RebuildError::Other(
                 "no ready repositories to build".to_owned(),
             ));
         }
-        let cache2 = cache.clone();
+        // Update each repo under its own read guard, releasing it before the next repo so an
+        // unrelated repo's eviction/maintenance does not wait for the whole rebuild.
+        let mut present = Vec::new();
+        let mut target = BTreeSet::new();
+        let mut changed = false;
+        for repo in ready {
+            let guard = cache.lock(&repo.url).read_owned().await;
+            if !repo.path.exists() {
+                continue;
+            }
+            let url = repo.url.clone();
+            let path = repo.path.clone();
+            target.insert(url.clone());
+            let slot2 = slot.clone();
+            let cache2 = cache.clone();
+            let update_url = url.clone();
+            let update_path = path.clone();
+            let res = tokio::task::spawn_blocking(move || -> Result<bool, RebuildError> {
+                let _guard = guard;
+                if cache2.disk_low() {
+                    return Err(RebuildError::Paused);
+                }
+                let mut guard = slot2
+                    .lock()
+                    .map_err(|_| RebuildError::Other("build engine lock poisoned".to_owned()))?;
+                let engine = guard
+                    .as_mut()
+                    .ok_or_else(|| RebuildError::Other("build engine missing".to_owned()))?;
+                let head = index::local_head(&update_path)?;
+                Ok(engine.update_repo(&update_url, &update_path, head)?)
+            })
+            .await;
+            match res {
+                Ok(Ok(c)) => changed |= c,
+                Ok(Err(e)) => {
+                    ops::discard_build(&build_dir);
+                    return Err(e);
+                }
+                Err(e) => {
+                    ops::discard_build(&build_dir);
+                    return Err(RebuildError::Other(e.to_string()));
+                }
+            }
+            present.push(ReadyRepo { url, path });
+        }
+        if present.is_empty() {
+            ops::discard_build(&build_dir);
+            return Err(RebuildError::Other(
+                "no ready repositories to build".to_owned(),
+            ));
+        }
         let slot2 = slot.clone();
-        let pass = tokio::task::spawn_blocking(move || -> Result<Pass, RebuildError> {
+        let cache2 = cache.clone();
+        let target2 = target.clone();
+        let deleted = tokio::task::spawn_blocking(move || -> Result<bool, RebuildError> {
             let mut guard = slot2
                 .lock()
                 .map_err(|_| RebuildError::Other("build engine lock poisoned".to_owned()))?;
             let engine = guard
                 .as_mut()
                 .ok_or_else(|| RebuildError::Other("build engine missing".to_owned()))?;
-            let target: BTreeSet<String> = items.iter().map(|i| i.url.clone()).collect();
             let mut changed = false;
-            for item in &items {
-                if cache2.disk_low() {
-                    return Err(RebuildError::Paused);
-                }
-                let head = index::local_head(&item.path)?;
-                changed |= engine.update_repo(&item.url, &item.path, head)?;
-            }
             for url in engine.indexed_repos()? {
-                if target.contains(&url) {
+                if target2.contains(&url) {
                     continue;
                 }
                 if cache2.disk_low() {
@@ -1126,49 +1243,11 @@ async fn rebuild_inner(cache: &Arc<RepoCache>, search: &Search) -> Result<(), Re
                 }
                 changed |= engine.delete_repo(&url)?;
             }
-            if changed {
-                return Ok(Pass::Changed);
-            }
-            // Validate the marker set, current manifest and local heads while read locks are held.
-            let states = engine.repo_states()?;
-            if states.keys().cloned().collect::<BTreeSet<_>>() != target {
-                return Ok(Pass::Changed);
-            }
-            for item in &items {
-                let head = index::local_head(&item.path)?;
-                let Some(st) = states.get(&item.url) else {
-                    return Ok(Pass::Changed);
-                };
-                if st.rules != build_rules
-                    || !same_commit(head, &st.commit)
-                    || !index::commit_readable(&item.path, &st.commit)
-                {
-                    return Ok(Pass::Changed);
-                }
-            }
-            // Sample read-back: stored snippets must match the Git blobs at the marker commits.
-            for chunk in engine.snapshot().sample_chunks(16)? {
-                let Some(item) = items.iter().find(|i| i.url == chunk.repo) else {
-                    return Err(RebuildError::Other(
-                        "sample read-back from unknown repository".to_owned(),
-                    ));
-                };
-                let Some(st) = states.get(&chunk.repo) else {
-                    return Err(RebuildError::Other(
-                        "sample read-back without repo marker".to_owned(),
-                    ));
-                };
-                index::verify_sample(&item.path, &st.commit, &chunk)?;
-            }
-            Ok(Pass::Validated)
+            Ok(changed)
         })
         .await;
-        match pass {
-            Ok(Ok(Pass::Validated)) => {
-                validated = true;
-                break;
-            }
-            Ok(Ok(Pass::Changed)) => continue,
+        match deleted {
+            Ok(Ok(c)) => changed |= c,
             Ok(Err(e)) => {
                 ops::discard_build(&build_dir);
                 return Err(e);
@@ -1178,6 +1257,113 @@ async fn rebuild_inner(cache: &Arc<RepoCache>, search: &Search) -> Result<(), Re
                 return Err(RebuildError::Other(e.to_string()));
             }
         }
+        if changed {
+            continue;
+        }
+        let slot2 = slot.clone();
+        let target2 = target.clone();
+        let markers =
+            tokio::task::spawn_blocking(move || -> Result<Option<RebuildMarkers>, RebuildError> {
+                let guard = slot2
+                    .lock()
+                    .map_err(|_| RebuildError::Other("build engine lock poisoned".to_owned()))?;
+                let engine = guard
+                    .as_ref()
+                    .ok_or_else(|| RebuildError::Other("build engine missing".to_owned()))?;
+                let states = engine.repo_states()?;
+                if states.keys().cloned().collect::<BTreeSet<_>>() != target2 {
+                    return Ok(None);
+                }
+                let samples = engine.snapshot().sample_chunks(16)?;
+                Ok(Some((states, samples)))
+            })
+            .await;
+        let (states, samples) = match markers {
+            Ok(Ok(Some(v))) => v,
+            Ok(Ok(None)) => continue,
+            Ok(Err(e)) => {
+                ops::discard_build(&build_dir);
+                return Err(e);
+            }
+            Err(e) => {
+                ops::discard_build(&build_dir);
+                return Err(RebuildError::Other(e.to_string()));
+            }
+        };
+        let states = Arc::new(states);
+        // Revalidate each repo's marker, commit readability and local head under a brief read guard.
+        let mut current = true;
+        for repo in &present {
+            let guard = cache.lock(&repo.url).read_owned().await;
+            let url = repo.url.clone();
+            let path = repo.path.clone();
+            let states2 = states.clone();
+            let res = tokio::task::spawn_blocking(move || -> Result<bool, RebuildError> {
+                let _guard = guard;
+                Ok(
+                    inspect_repo_index_state(&path, states2.get(&url), build_rules)
+                        == RepoIndexState::Current,
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    current = false;
+                    break;
+                }
+                Ok(Err(e)) => {
+                    ops::discard_build(&build_dir);
+                    return Err(e);
+                }
+                Err(e) => {
+                    ops::discard_build(&build_dir);
+                    return Err(RebuildError::Other(e.to_string()));
+                }
+            }
+        }
+        if !current {
+            continue;
+        }
+        // Sample read-back: stored snippets must match the Git blobs at the marker commits, under
+        // the read guard of the repo being read.
+        for chunk in samples {
+            let Some(repo) = present.iter().find(|r| r.url == chunk.repo) else {
+                ops::discard_build(&build_dir);
+                return Err(RebuildError::Other(
+                    "sample read-back from unknown repository".to_owned(),
+                ));
+            };
+            let Some(st) = states.get(&chunk.repo) else {
+                ops::discard_build(&build_dir);
+                return Err(RebuildError::Other(
+                    "sample read-back without repo marker".to_owned(),
+                ));
+            };
+            let commit = st.commit.clone();
+            let url = repo.url.clone();
+            let path = repo.path.clone();
+            let guard = cache.lock(&url).read_owned().await;
+            let res = tokio::task::spawn_blocking(move || -> Result<(), RebuildError> {
+                let _guard = guard;
+                index::verify_sample(&path, &commit, &chunk)?;
+                Ok(())
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    ops::discard_build(&build_dir);
+                    return Err(e);
+                }
+                Err(e) => {
+                    ops::discard_build(&build_dir);
+                    return Err(RebuildError::Other(e.to_string()));
+                }
+            }
+        }
+        validated = true;
+        break;
     }
     if !validated {
         ops::discard_build(&build_dir);
@@ -1617,21 +1803,11 @@ async fn run_inner(
     }
 
     let explicit = req.repos.is_some();
-    let mut items = Vec::new();
+    let mut ready = Vec::new();
     for url in &targets {
         let cred = authorize(&cfg, scope, url).ok().flatten();
         match cache.readiness(url, cred) {
-            Readiness::Ready => {
-                let guard = cache.lock(url).read_owned().await;
-                let path = cache.path(url);
-                if path.exists() {
-                    items.push(RepoItem {
-                        url: url.clone(),
-                        path,
-                        _guard: guard,
-                    });
-                }
-            }
+            Readiness::Ready => ready.push(url.clone()),
             Readiness::Invalid if explicit => {
                 return Err(gitfar_proto::ErrorBody::new(
                     gitfar_proto::ErrorCode::UpstreamUnavailable,
@@ -1641,7 +1817,7 @@ async fn run_inner(
             _ => {}
         }
     }
-    if items.is_empty() {
+    if ready.is_empty() {
         let has_tri = cache
             .search_index()
             .snapshot()
@@ -1656,17 +1832,57 @@ async fn run_inner(
 
     let search = cache.search_index().clone();
     let configured_trigrams = cfg.search.trigrams;
-    let (response, literal_verified, pre_rerank) = tokio::task::spawn_blocking(move || {
-        let Some(snap) = search.snapshot() else {
+    let snap = match search.snapshot() {
+        Some(snap) => snap,
+        None => {
             check_literal_capability(&prepared, false, configured_trigrams)?;
-            return Ok((
-                empty_response(route, SearchCoverage::NotReady),
-                0,
-                Vec::new(),
-            ));
+            return Ok(RunOutcome {
+                response: empty_response(route, SearchCoverage::NotReady),
+                literal_verified: 0,
+                pre_rerank: Vec::new(),
+            });
+        }
+    };
+    check_literal_capability(&prepared, snap.has_trigrams(), configured_trigrams)?;
+    let serving_rules = text::rules(snap.has_trigrams());
+    let states = {
+        let snap2 = snap.clone();
+        tokio::task::spawn_blocking(move || snap2.repo_states())
+            .await
+            .map_err(internal)?
+            .map_err(internal)?
+    };
+    // Only ready targets with a current-rule marker in the pinned snapshot need a local Git read;
+    // authorization and request filtering have already narrowed `targets`.
+    let mut items = Vec::new();
+    for url in ready {
+        let Some(st) = states.get(&url) else {
+            continue;
         };
+        if st.rules != serving_rules {
+            continue;
+        }
+        let guard = cache.lock(&url).read_owned().await;
+        let path = cache.path(&url);
+        if path.exists() {
+            items.push(RepoItem {
+                url,
+                path,
+                _guard: guard,
+            });
+        }
+    }
+    if items.is_empty() {
+        return Ok(RunOutcome {
+            response: empty_response(route, SearchCoverage::NotReady),
+            literal_verified: 0,
+            pre_rerank: Vec::new(),
+        });
+    }
+    let (response, literal_verified, pre_rerank) = tokio::task::spawn_blocking(move || {
         search_snapshot(
             &snap,
+            &states,
             &targets,
             &items,
             &prepared,
@@ -1701,6 +1917,7 @@ fn check_literal_capability(
 
 fn search_snapshot(
     snap: &Snapshot,
+    states: &BTreeMap<String, index::RepoState>,
     targets: &[String],
     items: &[RepoItem],
     prepared: &Prepared,
@@ -1713,26 +1930,18 @@ fn search_snapshot(
     let mut lagging = false;
     let mut definition_incomplete = false;
     for item in items {
-        let Some(st) = snap.state(&item.url).map_err(internal)? else {
+        let Some(st) = states.get(&item.url) else {
             continue;
         };
-        if st.rules != serving_rules || !index::commit_readable(&item.path, &st.commit) {
-            continue;
+        match inspect_repo_index_state(&item.path, Some(st), serving_rules) {
+            RepoIndexState::Current => {}
+            RepoIndexState::Lagging => lagging = true,
+            RepoIndexState::Unavailable => continue,
         }
         if st.syntax_fallback_files() > 0 {
             definition_incomplete = true;
         }
-        let current = match index::local_head(&item.path) {
-            Ok(head) => {
-                let head = head.to_string();
-                head == st.commit
-            }
-            Err(_) => false,
-        };
-        if !current {
-            lagging = true;
-        }
-        usable.insert(item.url.clone(), st.commit);
+        usable.insert(item.url.clone(), st.commit.clone());
     }
     let coverage = if usable.is_empty() {
         SearchCoverage::NotReady
