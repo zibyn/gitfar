@@ -327,6 +327,7 @@ pub struct SearchResult {
     /// Offline evaluation only: candidates before final reranking/output budgeting. For words
     /// this is the raw top-80 pool before duplicate collapse, test preference and same-file
     /// postponement; for other modes it is the sorted/verified candidate list.
+    #[cfg(feature = "search-eval")]
     pub pre_rerank: Vec<HitDoc>,
     /// The strict query had zero hits and glossary concepts were executed instead.
     pub glossary_only: bool,
@@ -336,6 +337,39 @@ pub struct SearchResult {
     pub literal_verified: usize,
 }
 
+impl SearchResult {
+    fn plain(
+        docs: Vec<HitDoc>,
+        glossary_only: bool,
+        literal_truncated: bool,
+        literal_verified: usize,
+    ) -> SearchResult {
+        SearchResult {
+            docs,
+            #[cfg(feature = "search-eval")]
+            pre_rerank: Vec::new(),
+            glossary_only,
+            literal_truncated,
+            literal_verified,
+        }
+    }
+
+    #[cfg(feature = "search-eval")]
+    fn observed_docs(mut self, observe: bool) -> SearchResult {
+        if observe {
+            self.pre_rerank = self.docs.clone();
+        }
+        self
+    }
+
+    #[cfg(feature = "search-eval")]
+    fn observed_pool(mut self, pool: Vec<HitDoc>) -> SearchResult {
+        self.pre_rerank = pool;
+        self
+    }
+}
+
+#[cfg(feature = "search-eval")]
 impl Stats {
     pub fn files(&self) -> u64 {
         self.files
@@ -1306,16 +1340,10 @@ impl Snapshot {
         &self,
         input: &QueryInput,
         q: &LiteralQuery,
-        observe: bool,
+        #[cfg(feature = "search-eval")] observe: bool,
     ) -> Result<SearchResult, String> {
         let Some(query) = self.literal_query(input, q)? else {
-            return Ok(SearchResult {
-                docs: Vec::new(),
-                pre_rerank: Vec::new(),
-                glossary_only: false,
-                literal_truncated: false,
-                literal_verified: 0,
-            });
+            return Ok(SearchResult::plain(Vec::new(), false, false, 0));
         };
         let limit = gitfar_proto::SEARCH_CANDIDATE_POOL + 1;
         let top = self
@@ -1369,13 +1397,10 @@ impl Snapshot {
             .take(gitfar_proto::SEARCH_CANDIDATE_POOL)
             .filter(|d| d.snippet.contains(&q.text))
             .collect();
-        Ok(SearchResult {
-            pre_rerank: if observe { docs.clone() } else { Vec::new() },
-            docs,
-            glossary_only: false,
-            literal_truncated,
-            literal_verified,
-        })
+        let out = SearchResult::plain(docs, false, literal_truncated, literal_verified);
+        #[cfg(feature = "search-eval")]
+        let out = out.observed_docs(observe);
+        Ok(out)
     }
 
     fn words_query(
@@ -1446,6 +1471,7 @@ impl Snapshot {
         Some(Box::new(BooleanQuery::new(clauses)))
     }
 
+    #[cfg(feature = "search-eval")]
     fn search_words(
         &self,
         input: &QueryInput,
@@ -1461,6 +1487,17 @@ impl Snapshot {
             let reranked = self.rerank_words(raw, input.prefer_tests);
             Ok((Vec::new(), reranked))
         }
+    }
+
+    #[cfg(not(feature = "search-eval"))]
+    fn search_words(
+        &self,
+        input: &QueryInput,
+        concepts: &[Vec<String>],
+        phrase: Option<&[String]>,
+    ) -> Result<Vec<HitDoc>, String> {
+        let raw = self.search_words_pool(input, concepts, phrase)?;
+        Ok(self.rerank_words(raw, input.prefer_tests))
     }
 
     fn search_words_pool(
@@ -1564,66 +1601,62 @@ impl Snapshot {
 
     /// One Searcher serves filtering, matching and hit metadata for the whole query.
     pub fn search(&self, input: &QueryInput) -> Result<SearchResult, String> {
-        self.search_inner(input, false)
+        self.search_inner(
+            input,
+            #[cfg(feature = "search-eval")]
+            false,
+        )
     }
 
     /// Offline evaluation variant of [`Snapshot::search`] that also retains the pre-rerank
     /// candidate pool. Production queries call [`Snapshot::search`] and pay no extra clones.
+    #[cfg(feature = "search-eval")]
     pub fn search_observed(&self, input: &QueryInput) -> Result<SearchResult, String> {
         self.search_inner(input, true)
     }
 
-    fn search_inner(&self, input: &QueryInput, observe: bool) -> Result<SearchResult, String> {
+    fn search_inner(
+        &self,
+        input: &QueryInput,
+        #[cfg(feature = "search-eval")] observe: bool,
+    ) -> Result<SearchResult, String> {
         if input.repos.is_empty() {
-            return Ok(SearchResult {
-                docs: Vec::new(),
-                pre_rerank: Vec::new(),
-                glossary_only: false,
-                literal_truncated: false,
-                literal_verified: 0,
-            });
+            return Ok(SearchResult::plain(Vec::new(), false, false, 0));
         }
         if let QueryMatcher::Literal(q) = &input.matcher {
-            return self.search_literal(input, q, observe);
+            return self.search_literal(
+                input,
+                q,
+                #[cfg(feature = "search-eval")]
+                observe,
+            );
         }
         if let QueryMatcher::Words(w) = &input.matcher {
+            #[cfg(feature = "search-eval")]
             let (strict_pool, strict) =
                 self.search_words(input, &w.concepts, w.phrase.as_deref(), observe)?;
+            #[cfg(not(feature = "search-eval"))]
+            let strict = self.search_words(input, &w.concepts, w.phrase.as_deref())?;
             if !strict.is_empty() {
-                return Ok(SearchResult {
-                    docs: strict,
-                    pre_rerank: strict_pool,
-                    glossary_only: false,
-                    literal_truncated: false,
-                    literal_verified: 0,
-                });
+                let out = SearchResult::plain(strict, false, false, 0);
+                #[cfg(feature = "search-eval")]
+                let out = out.observed_pool(strict_pool);
+                return Ok(out);
             }
             if w.glossary_concepts.is_empty() {
-                return Ok(SearchResult {
-                    docs: Vec::new(),
-                    pre_rerank: Vec::new(),
-                    glossary_only: false,
-                    literal_truncated: false,
-                    literal_verified: 0,
-                });
+                return Ok(SearchResult::plain(Vec::new(), false, false, 0));
             }
+            #[cfg(feature = "search-eval")]
             let (pool, docs) = self.search_words(input, &w.glossary_concepts, None, observe)?;
-            return Ok(SearchResult {
-                docs,
-                pre_rerank: pool,
-                glossary_only: true,
-                literal_truncated: false,
-                literal_verified: 0,
-            });
+            #[cfg(not(feature = "search-eval"))]
+            let docs = self.search_words(input, &w.glossary_concepts, None)?;
+            let out = SearchResult::plain(docs, true, false, 0);
+            #[cfg(feature = "search-eval")]
+            let out = out.observed_pool(pool);
+            return Ok(out);
         }
         let Some(q) = self.basic_query(input) else {
-            return Ok(SearchResult {
-                docs: Vec::new(),
-                pre_rerank: Vec::new(),
-                glossary_only: false,
-                literal_truncated: false,
-                literal_verified: 0,
-            });
+            return Ok(SearchResult::plain(Vec::new(), false, false, 0));
         };
         let definition = match &input.matcher {
             QueryMatcher::Definition(q) => Some(q),
@@ -1689,13 +1722,10 @@ impl Snapshot {
                 .then_with(|| a.path.cmp(&b.path))
                 .then_with(|| a.start_line.cmp(&b.start_line))
         });
-        Ok(SearchResult {
-            pre_rerank: if observe { hits.clone() } else { Vec::new() },
-            docs: hits,
-            glossary_only: false,
-            literal_truncated: false,
-            literal_verified: 0,
-        })
+        let out = SearchResult::plain(hits, false, false, 0);
+        #[cfg(feature = "search-eval")]
+        let out = out.observed_docs(observe);
+        Ok(out)
     }
 }
 

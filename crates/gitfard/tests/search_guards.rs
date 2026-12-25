@@ -116,6 +116,7 @@ async fn search_skips_local_work_for_a_repo_without_a_usable_marker() {
     assert_eq!(r["hits"].as_array().unwrap().len(), 2, "{r}");
 }
 
+#[cfg(feature = "search-eval")]
 #[tokio::test]
 async fn status_and_eval_summary_agree_on_lagging_repos() {
     let repos: support::Repos<'_> = &[
