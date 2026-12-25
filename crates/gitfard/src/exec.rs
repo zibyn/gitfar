@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gitfar_proto::{Cursor, ErrorBody, ErrorCode, Params, Primitive, Request, Resume};
+use gitfar_proto::{Cursor, ErrorBody, ErrorCode, Primitive, Request, Resume};
 use gix::ObjectId;
 use tokio::sync::OwnedRwLockReadGuard;
 
@@ -103,10 +103,10 @@ async fn run_logged(
     let scope = token.scope.as_deref();
     // A fresh request is a resume from offset zero; a cursor carries the SHA it is pinned to.
     let (job, pinned) = match Request::parse(primitive, body)? {
-        Request::Fresh(p) => (fresh(p), None),
+        Request::Fresh(r) => (r, None),
         Request::Resume(c) => (c.resume, Some(c.resolved_commit)),
     };
-    let (repo, rev) = target(&job);
+    let (repo, rev) = job.target();
     log_fields.rev = rev.map(str::to_owned);
     let cfg = config.current();
     let deadline = Instant::now() + cfg.server.request_deadline;
@@ -193,48 +193,6 @@ async fn execute(
 pub(crate) fn git_processes() -> (usize, usize) {
     let limit = cli::limit();
     (limit - cli::semaphore().available_permits(), limit)
-}
-
-fn fresh(p: Params) -> Resume {
-    match p {
-        Params::Read(p) => Resume::Read {
-            next_line: p.start_line.unwrap_or(1),
-            params: p,
-        },
-        Params::List(p) => Resume::List {
-            params: p,
-            skipped: 0,
-        },
-        Params::Grep(p) => Resume::Grep {
-            params: p,
-            path: String::new(),
-            line: 0,
-        },
-        Params::Log(p) => Resume::Log {
-            params: p,
-            skipped: 0,
-        },
-        Params::Show(p) => Resume::Show {
-            params: p,
-            byte_offset: 0,
-        },
-        Params::Blame(p) => Resume::Blame {
-            next_line: p.start_line,
-            params: p,
-        },
-    }
-}
-
-/// `(repo, rev)` of a job.
-fn target(job: &Resume) -> (&str, Option<&str>) {
-    match job {
-        Resume::Read { params: p, .. } => (&p.repo, p.rev.as_deref()),
-        Resume::Grep { params: p, .. } => (&p.repo, p.rev.as_deref()),
-        Resume::List { params: p, .. } => (&p.repo, p.rev.as_deref()),
-        Resume::Log { params: p, .. } => (&p.repo, p.rev.as_deref()),
-        Resume::Show { params: p, .. } => (&p.repo, Some(&p.rev)),
-        Resume::Blame { params: p, .. } => (&p.repo, p.rev.as_deref()),
-    }
 }
 
 /// The `next` cursor resuming `resume` on `commit`.
