@@ -21,6 +21,7 @@ pub enum SearchMode {
     Definition,
     Words,
     Auto,
+    Literal,
 }
 
 impl SearchMode {
@@ -30,6 +31,7 @@ impl SearchMode {
         SearchMode::Definition,
         SearchMode::Words,
         SearchMode::Auto,
+        SearchMode::Literal,
     ];
 
     pub fn name(self) -> &'static str {
@@ -38,6 +40,7 @@ impl SearchMode {
             SearchMode::Definition => "definition",
             SearchMode::Words => "words",
             SearchMode::Auto => "auto",
+            SearchMode::Literal => "literal",
         }
     }
 
@@ -69,6 +72,7 @@ pub enum SearchWarning {
     DefinitionCoverageIncomplete,
     AutoFallback,
     GlossaryConceptsOnly,
+    LiteralVerificationPoolTruncated,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

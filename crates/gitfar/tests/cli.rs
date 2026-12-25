@@ -695,7 +695,6 @@ fn search_flags_map_to_shared_request_and_reject_rev_or_cursor() {
     for args in [
         &["search", "q", "--rev", "main"][..],
         &["search", "q", "--cursor", "CUR"],
-        &["search", "q", "--mode", "literal"],
         &["search", "q", "--prefer", "bogus"],
     ] {
         let o = s.run(args);
@@ -707,7 +706,7 @@ fn search_flags_map_to_shared_request_and_reject_rev_or_cursor() {
         "usage errors must not reach the server"
     );
 
-    for mode in ["words", "auto"] {
+    for mode in ["words", "auto", "literal"] {
         let o = s.run(&["search", "q", "--mode", mode]);
         assert_eq!(o.status.code(), Some(0), "{mode}: {}", stderr(&o));
         assert_eq!(s.last_body().1["mode"], mode);

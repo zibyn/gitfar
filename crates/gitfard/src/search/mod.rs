@@ -25,7 +25,9 @@ use crate::authz::{authorize, canonicalize};
 use crate::cache::{Readiness, RepoCache};
 use crate::config::{Config, ConfigHandle};
 use crate::http::TokenCtx;
-use index::{DefinitionQuery, Engine, QueryInput, QueryMatcher, Snapshot, WordsQuery};
+use index::{
+    DefinitionQuery, Engine, LiteralQuery, QueryInput, QueryMatcher, Snapshot, WordsQuery,
+};
 
 /// Rendered plain text (hit headers, snippets and diagnostics footer) is capped at 64 KiB.
 const SEARCH_PLAIN_BYTE_BUDGET: usize = 64 * 1024;
@@ -455,6 +457,7 @@ struct Prepared {
     token_matcher: QueryMatcher,
     definition_matcher: QueryMatcher,
     words_matcher: QueryMatcher,
+    literal_matcher: Option<LiteralQuery>,
     lang: Option<String>,
     path_prefix: Option<String>,
     prefer_tests: Option<bool>,
@@ -544,6 +547,25 @@ fn auto_primary(query: &str) -> SearchMode {
     SearchMode::Words
 }
 
+fn literal_query(query: &str) -> Result<LiteralQuery, gitfar_proto::ErrorBody> {
+    let terms = text::literal_terms(query);
+    if terms.required.is_empty() {
+        let hint = if terms.single_word {
+            "literal mode needs a word bounded inside the query; use mode=token for a complete \
+             word, enable trigrams (tri), or use single-repo grep -F"
+        } else {
+            "literal mode needs a full word bounded inside the query; enable trigrams (tri) or \
+             use single-repo grep -F"
+        };
+        return Err(invalid(hint));
+    }
+    Ok(LiteralQuery {
+        text: query.to_owned(),
+        required: terms.required,
+        boost: terms.boost,
+    })
+}
+
 fn prepare(req: &SearchRequest, cfg: &Config) -> Result<Prepared, gitfar_proto::ErrorBody> {
     req.validate().map_err(invalid)?;
     let path_prefix = match &req.path_prefix {
@@ -559,6 +581,11 @@ fn prepare(req: &SearchRequest, cfg: &Config) -> Result<Prepared, gitfar_proto::
     } else {
         requested
     };
+    let literal_matcher = if requested == SearchMode::Literal {
+        Some(literal_query(&req.query)?)
+    } else {
+        None
+    };
     Ok(Prepared {
         requested,
         auto_primary: primary,
@@ -567,6 +594,7 @@ fn prepare(req: &SearchRequest, cfg: &Config) -> Result<Prepared, gitfar_proto::
         },
         definition_matcher: definition_matcher(&req.query),
         words_matcher: words_matcher(&req.query, &cfg.search.glossary),
+        literal_matcher,
         lang,
         path_prefix,
         prefer_tests,
@@ -726,6 +754,7 @@ fn search_snapshot(
     let mut warnings = Vec::new();
     let mut docs = Vec::new();
     let mut glossary_only = false;
+    let mut literal_truncated = false;
     let mut route = prepared.initial_route();
     if !usable.is_empty() {
         let input = |matcher: QueryMatcher| QueryInput {
@@ -777,6 +806,16 @@ fn search_snapshot(
                 glossary_only = r.glossary_only;
                 docs = r.docs;
             }
+            SearchMode::Literal => {
+                let q = prepared
+                    .literal_matcher
+                    .clone()
+                    .ok_or_else(|| "literal query missing".to_owned())?;
+                let r = snap.search(&input(QueryMatcher::Literal(q)))?;
+                route = SearchMode::Literal;
+                docs = r.docs;
+                literal_truncated = r.literal_truncated;
+            }
         }
     }
     if route == SearchMode::Definition && !usable.is_empty() && definition_incomplete {
@@ -784,6 +823,9 @@ fn search_snapshot(
     }
     if glossary_only {
         warnings.push(SearchWarning::GlossaryConceptsOnly);
+    }
+    if literal_truncated {
+        warnings.push(SearchWarning::LiteralVerificationPoolTruncated);
     }
     let mut used_chars = 0usize;
     let mut used_bytes = 0usize;

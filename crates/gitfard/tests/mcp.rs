@@ -366,7 +366,7 @@ async fn search_code_is_opt_in_and_readable() {
     assert_eq!(tool.input_schema["additionalProperties"], false);
     assert!(tool.input_schema["properties"]["repos"].is_object());
     let input_text = serde_json::to_string(tool.input_schema.as_ref()).unwrap();
-    for mode in ["token", "definition", "words", "auto"] {
+    for mode in ["token", "definition", "words", "auto", "literal"] {
         assert!(
             input_text.contains(&format!("\"{mode}\"")),
             "shared modes advertise {mode}: {input_text}"

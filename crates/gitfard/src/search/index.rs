@@ -31,6 +31,8 @@ const PREFER_IMPLEMENTATION_TEST_FACTOR: f32 = 0.55;
 const PREFER_TESTS_TEST_FACTOR: f32 = 1.8;
 /// Moderately pushes later segments of the same file behind other files' hits.
 const SAME_FILE_FACTOR: f32 = 0.5;
+/// Optional bonus for boundary words of a `literal` query (left/right edge words).
+const LITERAL_BOUNDARY_BOOST: f32 = 2.0;
 
 #[derive(Clone, Copy)]
 struct Fields {
@@ -227,11 +229,21 @@ pub struct WordsQuery {
     pub phrase: Option<Vec<String>>,
 }
 
+/// `literal` prefilter conditions. The raw query is the final verbatim check; required terms
+/// are full words bounded on both sides inside the query, boost terms touch a query edge.
+#[derive(Clone)]
+pub struct LiteralQuery {
+    pub text: String,
+    pub required: Vec<String>,
+    pub boost: Vec<String>,
+}
+
 #[derive(Clone)]
 pub enum QueryMatcher {
     Token { tokens: Vec<String> },
     Definition(DefinitionQuery),
     Words(WordsQuery),
+    Literal(LiteralQuery),
 }
 
 pub struct QueryInput {
@@ -262,6 +274,8 @@ pub struct SearchResult {
     pub docs: Vec<HitDoc>,
     /// The strict query had zero hits and glossary concepts were executed instead.
     pub glossary_only: bool,
+    /// Literal candidates had at least one more document than could be verified.
+    pub literal_truncated: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -917,9 +931,109 @@ impl Snapshot {
                     ));
                 }
             }
-            QueryMatcher::Words(_) => return None,
+            QueryMatcher::Words(_) | QueryMatcher::Literal(_) => return None,
         }
         Some(Box::new(BooleanQuery::new(subs)))
+    }
+
+    fn literal_query(&self, input: &QueryInput, q: &LiteralQuery) -> Option<Box<dyn Query>> {
+        if q.required.is_empty() {
+            return None;
+        }
+        let mut subs = self.base_filter(input);
+        for term in &q.required {
+            subs.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.f.tokens, term),
+                    IndexRecordOption::WithFreqsAndPositions,
+                )),
+            ));
+        }
+        // Boundary words only add score; ticket 11 can replace these prefilter conditions with
+        // character trigrams when available without changing candidate verification below.
+        for term in &q.boost {
+            subs.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(self.f.tokens, term),
+                        IndexRecordOption::WithFreqsAndPositions,
+                    )),
+                    LITERAL_BOUNDARY_BOOST,
+                )),
+            ));
+        }
+        Some(Box::new(BooleanQuery::new(subs)))
+    }
+
+    /// Fetches one extra candidate to detect truncation, verifies at most the base pool size
+    /// against the exact case-sensitive query text, and reports whether an extra candidate
+    /// existed. Shared by every literal prefilter (including future trigram support).
+    fn search_literal(&self, input: &QueryInput, q: &LiteralQuery) -> Result<SearchResult, String> {
+        let Some(query) = self.literal_query(input, q) else {
+            return Ok(SearchResult {
+                docs: Vec::new(),
+                glossary_only: false,
+                literal_truncated: false,
+            });
+        };
+        let limit = gitfar_proto::SEARCH_CANDIDATE_POOL + 1;
+        let top = self
+            .searcher
+            .search(query.as_ref(), &TopDocs::with_limit(limit).order_by_score())
+            .map_err(|e| e.to_string())?;
+        let mut hits = Vec::with_capacity(top.len());
+        for (score, addr) in top {
+            let doc: TantivyDocument = self.searcher.doc(addr).map_err(|e| e.to_string())?;
+            let is_test = doc.get_first(self.f.is_test).and_then(|v| v.as_u64()) == Some(1);
+            let score = match input.prefer_tests {
+                Some(prefer) if is_test == prefer => score + 100.0,
+                _ => score,
+            };
+            let start_line = doc
+                .get_first(self.f.start_line)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let end_line = doc
+                .get_first(self.f.end_line)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            hits.push(HitDoc {
+                repo: text_of(&doc, self.f.repo).unwrap_or_default(),
+                path: text_of(&doc, self.f.path).unwrap_or_default(),
+                start_line,
+                end_line,
+                lang: text_of(&doc, self.f.lang).unwrap_or_default(),
+                symbol: None,
+                snippet: text_of(&doc, self.f.snippet).unwrap_or_default(),
+                score,
+                is_test,
+                exact: false,
+            });
+        }
+        hits.sort_by(|a, b| {
+            let by_score = if (b.score - a.score).abs() <= 1e-6 {
+                Ordering::Equal
+            } else {
+                b.score.total_cmp(&a.score)
+            };
+            by_score
+                .then_with(|| a.repo.cmp(&b.repo))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.start_line.cmp(&b.start_line))
+        });
+        let literal_truncated = hits.len() > gitfar_proto::SEARCH_CANDIDATE_POOL;
+        let docs = hits
+            .into_iter()
+            .take(gitfar_proto::SEARCH_CANDIDATE_POOL)
+            .filter(|d| d.snippet.contains(&q.text))
+            .collect();
+        Ok(SearchResult {
+            docs,
+            glossary_only: false,
+            literal_truncated,
+        })
     }
 
     fn words_query(
@@ -1095,7 +1209,11 @@ impl Snapshot {
             return Ok(SearchResult {
                 docs: Vec::new(),
                 glossary_only: false,
+                literal_truncated: false,
             });
+        }
+        if let QueryMatcher::Literal(q) = &input.matcher {
+            return self.search_literal(input, q);
         }
         if let QueryMatcher::Words(w) = &input.matcher {
             let strict = self.search_words(input, &w.concepts, w.phrase.as_deref())?;
@@ -1103,24 +1221,28 @@ impl Snapshot {
                 return Ok(SearchResult {
                     docs: strict,
                     glossary_only: false,
+                    literal_truncated: false,
                 });
             }
             if w.glossary_concepts.is_empty() {
                 return Ok(SearchResult {
                     docs: Vec::new(),
                     glossary_only: false,
+                    literal_truncated: false,
                 });
             }
             let docs = self.search_words(input, &w.glossary_concepts, None)?;
             return Ok(SearchResult {
                 docs,
                 glossary_only: true,
+                literal_truncated: false,
             });
         }
         let Some(q) = self.basic_query(input) else {
             return Ok(SearchResult {
                 docs: Vec::new(),
                 glossary_only: false,
+                literal_truncated: false,
             });
         };
         let definition = match &input.matcher {
@@ -1190,6 +1312,7 @@ impl Snapshot {
         Ok(SearchResult {
             docs: hits,
             glossary_only: false,
+            literal_truncated: false,
         })
     }
 }

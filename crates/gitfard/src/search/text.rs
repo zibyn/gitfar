@@ -290,12 +290,16 @@ fn line_chars(line: &str) -> usize {
     line.chars().count()
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// Full words keep letters, digits and `_`, folded to lower case. Everything else separates.
 pub fn tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for c in text.chars() {
-        if c.is_alphanumeric() || c == '_' {
+        if is_word_char(c) {
             cur.extend(c.to_lowercase());
         } else if !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
@@ -305,6 +309,59 @@ pub fn tokens(text: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// Full-word terms a `literal` query can safely use as its prefilter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiteralTerms {
+    /// Lower-cased full words bounded by non-word characters on both sides inside the query.
+    pub required: Vec<String>,
+    /// Lower-cased full words touching a query edge; optional score boosts only.
+    pub boost: Vec<String>,
+    /// The entire raw query is one complete full word.
+    pub single_word: bool,
+}
+
+/// Splits a literal query with the same full-word boundaries and case folding as [`tokens`],
+/// preserving outer whitespace as boundary evidence instead of trimming the query.
+pub fn literal_terms(query: &str) -> LiteralTerms {
+    let mut required = BTreeSet::new();
+    let mut boost = BTreeSet::new();
+    let mut run: Option<(usize, String)> = None;
+    let len = query.len();
+    for (idx, c) in query.char_indices() {
+        if is_word_char(c) {
+            match &mut run {
+                Some((_, word)) => word.extend(c.to_lowercase()),
+                None => run = Some((idx, c.to_lowercase().collect())),
+            }
+        } else if let Some((start, word)) = run.take() {
+            classify_literal_word(start, idx, len, word, &mut required, &mut boost);
+        }
+    }
+    if let Some((start, word)) = run {
+        classify_literal_word(start, len, len, word, &mut required, &mut boost);
+    }
+    LiteralTerms {
+        required: required.into_iter().collect(),
+        boost: boost.into_iter().collect(),
+        single_word: !query.is_empty() && query.chars().all(is_word_char),
+    }
+}
+
+fn classify_literal_word(
+    start: usize,
+    end: usize,
+    len: usize,
+    word: String,
+    required: &mut BTreeSet<String>,
+    boost: &mut BTreeSet<String>,
+) {
+    if start > 0 && end < len {
+        required.insert(word);
+    } else {
+        boost.insert(word);
+    }
 }
 
 fn unique_tokens(text: &str) -> Vec<String> {

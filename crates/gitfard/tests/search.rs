@@ -806,7 +806,6 @@ async fn strict_request_validation_and_output_budget() {
         json!({"query": "BUDGETWORD", "rev": "HEAD"}),
         json!({"query": "BUDGETWORD", "bogus": true}),
         json!({"query": "BUDGETWORD", "mode": "bogus"}),
-        json!({"query": "BUDGETWORD", "mode": "literal"}),
         json!({"query": "BUDGETWORD", "path_prefix": "/abs"}),
         json!({"query": "BUDGETWORD", "path_prefix": "../up"}),
         json!({"query": "BUDGETWORD", "path_prefix": "src//a"}),

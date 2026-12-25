@@ -63,23 +63,20 @@ fn search_request_schema_is_strict_and_declares_implemented_modes() {
             "missing {field}: {text}"
         );
     }
-    for implemented in ["token", "definition", "words", "auto"] {
+    for implemented in ["token", "definition", "words", "auto", "literal"] {
         assert!(
             text.contains(&format!("\"{implemented}\"")),
             "implemented mode missing: {text}"
         );
     }
-    assert!(
-        !text.contains("\"literal\""),
-        "unimplemented mode declared: {text}"
-    );
     assert_eq!(
         SearchMode::ALL,
         &[
             SearchMode::Token,
             SearchMode::Definition,
             SearchMode::Words,
-            SearchMode::Auto
+            SearchMode::Auto,
+            SearchMode::Literal
         ]
     );
     assert_eq!(SearchMode::default_mode().name(), "auto");
@@ -116,6 +113,7 @@ fn search_response_schema_and_nullable_symbol() {
         "not_ready",
         "context_budget_truncated",
         "definition_coverage_incomplete",
+        "literal_verification_pool_truncated",
     ] {
         assert!(
             text.contains(&format!("\"{value}\"")),
