@@ -42,6 +42,7 @@ struct Fx {
     sha: String,
     shas: BTreeMap<String, String>,
     app: axum::Router,
+    cache: Arc<RepoCache>,
     cache_dir: PathBuf,
 }
 
@@ -76,7 +77,7 @@ fn add_repo(root: &Path, url: &str, files: &[(&str, &[u8])]) -> String {
     sha
 }
 
-fn app_from_config(tmp: &Path, config_text: &str) -> axum::Router {
+fn app_from_config(tmp: &Path, config_text: &str) -> (axum::Router, Arc<RepoCache>) {
     let cfg = tmp.join("gitfard.toml");
     std::fs::write(&cfg, config_text).unwrap();
     let config = Arc::new(ConfigHandle::load(&cfg).unwrap());
@@ -86,7 +87,7 @@ fn app_from_config(tmp: &Path, config_text: &str) -> axum::Router {
             .unwrap()
             .with_upstream(&base, Path::new("git")),
     );
-    gitfard::http::router(config, cache)
+    (gitfard::http::router(config, cache.clone()), cache)
 }
 
 fn token_hash(token: &str) -> String {
@@ -112,13 +113,14 @@ impl Fx {
              [[client_tokens]]\nid = \"all\"\nhash = \"{GLOBAL}\"\n",
             cache_dir.display()
         );
-        let app = app_from_config(tmp.path(), &cfg);
+        let (app, cache) = app_from_config(tmp.path(), &cfg);
         let shas = BTreeMap::from([("example.com/acme/x".to_owned(), sha.clone())]);
         Fx {
             _tmp: tmp,
             sha,
             shas,
             app,
+            cache,
             cache_dir,
         }
     }
@@ -158,7 +160,7 @@ impl Fx {
             cache_dir.display(),
             token_hash(SCOPED_TOKEN)
         );
-        let app = app_from_config(tmp.path(), &cfg);
+        let (app, cache) = app_from_config(tmp.path(), &cfg);
         let shas = BTreeMap::from([
             (VISIBLE.to_owned(), visible_sha.clone()),
             (HIDDEN.to_owned(), hidden_sha),
@@ -168,6 +170,7 @@ impl Fx {
             sha: visible_sha,
             shas,
             app,
+            cache,
             cache_dir,
         }
     }
@@ -346,6 +349,7 @@ async fn search_code_is_opt_in_and_readable() {
             .await;
         assert_eq!(status, StatusCode::OK, "warm {repo}: {r}");
     }
+    fx.cache.search_index().wait_idle().await;
     let c = fx.client().await;
     let tools = c.list_all_tools().await.unwrap();
     let names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
@@ -521,6 +525,7 @@ async fn search_code_renders_actual_route_and_fallback_warnings() {
             .await;
         assert_eq!(status, StatusCode::OK, "warm {repo}: {r}");
     }
+    fx.cache.search_index().wait_idle().await;
     let c = fx.client().await;
 
     // Structured identifier with no exact full-word hit falls back to words.
