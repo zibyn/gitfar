@@ -7,6 +7,7 @@ mod list;
 mod log;
 mod read;
 mod show;
+mod tree;
 
 use std::fmt::Display;
 use std::path::PathBuf;

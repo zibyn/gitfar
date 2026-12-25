@@ -5,7 +5,8 @@ use gitfar_proto::{
 };
 use globset::{GlobBuilder, GlobMatcher};
 
-use super::{internal, invalid, lookup, next, Node, BYTE_CAP};
+use super::tree;
+use super::{invalid, lookup, next, Node, BYTE_CAP};
 
 const MAX_ENTRIES: usize = 1000;
 
@@ -36,12 +37,25 @@ pub(super) fn run(
     let base = params.path.as_deref().unwrap_or("").trim_matches('/');
     match lookup(commit, base)? {
         Node::Dir(tree) => {
-            let prefix = if base.is_empty() {
-                String::new()
-            } else {
-                format!("{base}/")
-            };
-            walk(&tree, &prefix, 1, max_depth, &mut out)?;
+            for e in tree::listing(commit.repo, tree.id)?.entries.iter() {
+                let depth = e.path.bytes().filter(|&b| b == b'/').count() as u32 + 1;
+                if depth > max_depth {
+                    continue;
+                }
+                let path = if base.is_empty() {
+                    e.path.clone()
+                } else {
+                    format!("{base}/{}", e.path)
+                };
+                let kind = if e.mode.is_tree() {
+                    Kind::Dir
+                } else if e.mode.is_commit() {
+                    Kind::Submodule(e.oid)
+                } else {
+                    Kind::File
+                };
+                out.push(&path, kind);
+            }
         }
         Node::Submodule(id) => out.push(base, Kind::Submodule(id)),
         Node::File(_) => out.push(base, Kind::File),
@@ -106,31 +120,4 @@ impl Out {
             Kind::Submodule(id) => format!("{path}@ {}\n", &id.to_string()[..12]),
         });
     }
-}
-
-/// Pre-order walk in stored tree order, which is git's order (`ls-tree -r -t`).
-fn walk(
-    tree: &gix::Tree<'_>,
-    prefix: &str,
-    depth: u32,
-    max_depth: u32,
-    out: &mut Out,
-) -> Result<(), ErrorBody> {
-    for e in tree.iter() {
-        let e = e.map_err(internal)?;
-        let path = format!("{prefix}{}", e.filename());
-        let mode = e.mode();
-        if mode.is_tree() {
-            out.push(&path, Kind::Dir);
-            if depth < max_depth {
-                let sub = e.object().map_err(internal)?.into_tree();
-                walk(&sub, &format!("{path}/"), depth + 1, max_depth, out)?;
-            }
-        } else if mode.is_commit() {
-            out.push(&path, Kind::Submodule(e.object_id()));
-        } else {
-            out.push(&path, Kind::File);
-        }
-    }
-    Ok(())
 }

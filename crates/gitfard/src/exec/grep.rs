@@ -19,6 +19,7 @@ use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use rayon::prelude::*;
 
+use super::tree::{self, Resolved};
 use super::{internal, invalid, next, BYTE_CAP};
 use crate::admin::METRICS;
 
@@ -40,13 +41,15 @@ struct Engine {
 struct ByLen;
 impl quick_cache::Weighter<ObjectId, Arc<Vec<u8>>> for ByLen {
     fn weight(&self, _: &ObjectId, v: &Arc<Vec<u8>>) -> u64 {
-        v.len() as u64
+        // A zero-length vector marks a known-binary blob. Weigh it as 1 byte so quick_cache
+        // keeps it evictable (zero-weight entries are never evicted).
+        v.len().max(1) as u64
     }
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
-/// Sizes the scan pool (`0` = cores) and the blob LRU (`None` = 1/4 of RAM). Restart-only
+/// Sizes the scan pool (`0` = cores) and the blob LRU (`None` = 1/4 of the memory limit). Restart-only
 /// settings, so only the first call counts; without one, defaults are used.
 pub fn init(threads: usize, lru_budget: Option<u64>, max_object: u64) {
     let _ = ENGINE.set(Engine::new(threads, lru_budget, max_object));
@@ -68,7 +71,7 @@ fn engine() -> &'static Engine {
 
 impl Engine {
     fn new(threads: usize, budget: Option<u64>, max_object: u64) -> Engine {
-        let budget = budget.unwrap_or_else(|| mem_total() / 4).max(1);
+        let budget = budget.unwrap_or_else(|| memory_limit() / 4).max(1);
         Engine {
             pool: rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -86,7 +89,45 @@ impl Engine {
     }
 }
 
-/// shortcut: MemTotal ignores cgroup limits; read memory.max if containers get OOM-killed.
+/// Physical memory, or the smaller cgroup limit when running in a container.
+fn memory_limit() -> u64 {
+    let total = mem_total();
+    read_cgroup_limit().map_or(total, |limit| limit.min(total))
+}
+
+fn read_cgroup_limit() -> Option<u64> {
+    let v2 = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok();
+    let v1 = if v2.is_none() {
+        std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes").ok()
+    } else {
+        None
+    };
+    cgroup_limit(v2.as_deref(), v1.as_deref())
+}
+
+fn cgroup_limit(v2: Option<&str>, v1: Option<&str>) -> Option<u64> {
+    match v2 {
+        Some(s) => parse_cgroup_v2(s),
+        None => v1.and_then(parse_cgroup_v1),
+    }
+}
+
+fn parse_cgroup_v2(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.is_empty() || t == "max" {
+        return None;
+    }
+    t.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// cgroup v1 reports "unlimited" as a value near u64::MAX; treat anything that large as no limit.
+const CGROUP_V1_UNLIMITED: u64 = 1 << 60;
+
+fn parse_cgroup_v1(s: &str) -> Option<u64> {
+    let n = s.trim().parse::<u64>().ok()?;
+    (n > 0 && n < CGROUP_V1_UNLIMITED).then_some(n)
+}
+
 fn mem_total() -> u64 {
     std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -128,9 +169,17 @@ pub(super) fn run(
     if limit == 0 {
         return Err(invalid("max_results must be >= 1"));
     }
+    let fixed = params.fixed_string.unwrap_or(false);
+    if !fixed && has_bre_alternation(&params.pattern) {
+        let suggested = params.pattern.replace("\\|", "|");
+        return Err(invalid(format!(
+            "gitfar uses Rust regex (ERE-style): write `{suggested}` for alternation; \
+             to match a literal `|` use `[|]` or fixed_string"
+        )));
+    }
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(params.ignore_case.unwrap_or(false))
-        .fixed_strings(params.fixed_string.unwrap_or(false))
+        .fixed_strings(fixed)
         .line_terminator(Some(b'\n'))
         .build(&params.pattern)
         .map_err(invalid)?;
@@ -161,27 +210,59 @@ pub(super) fn run(
             && !exclude.is_match(p)
     };
 
-    // shortcut: walks the whole tree even under a path prefix; descend into it if that shows in profiles.
-    let mut rec = gix::traverse::tree::Recorder::default();
-    commit
-        .tree()
-        .map_err(internal)?
-        .traverse()
-        .breadthfirst(&mut rec)
-        .map_err(internal)?;
+    let root_tree = commit.tree().map_err(internal)?;
     // Regular and executable blobs only: no symlinks, no submodules (as `git grep`).
-    let mut files: Vec<File> = rec
-        .records
-        .into_iter()
-        .filter(|e| e.mode.is_blob())
-        .map(|e| File {
-            path: e.filepath.to_string(),
-            oid: e.oid,
-        })
-        .filter(|f| wanted(&f.path))
-        .collect();
-    // Bytewise full-path order is git's tree order.
-    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    // Listings are cached by tree OID and already in git's tree order; a path prefix descends
+    // straight to its subtree instead of walking the whole tree (issue #47).
+    let files: Vec<File> = if prefixes.is_empty() {
+        tree::listing(commit.repo, root_tree.id)?
+            .entries
+            .iter()
+            .filter(|e| e.mode.is_blob() && wanted(&e.path))
+            .map(|e| File {
+                path: e.path.clone(),
+                oid: e.oid,
+            })
+            .collect()
+    } else {
+        let mut files = Vec::new();
+        for p in &prefixes {
+            match tree::resolve(&root_tree, p)? {
+                Resolved::Tree(id) => {
+                    let base = p
+                        .split('/')
+                        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let pref = if base.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{base}/")
+                    };
+                    for e in tree::listing(commit.repo, id)?.entries.iter() {
+                        if !e.mode.is_blob() {
+                            continue;
+                        }
+                        let path = format!("{pref}{}", e.path);
+                        if wanted(&path) {
+                            files.push(File { path, oid: e.oid });
+                        }
+                    }
+                }
+                Resolved::Blob { path, oid } => {
+                    if wanted(&path) {
+                        files.push(File { path, oid });
+                    }
+                }
+                Resolved::Missing => {}
+            }
+        }
+        if prefixes.len() > 1 {
+            files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            files.dedup_by(|a, b| a.path == b.path);
+        }
+        files
+    };
     // A cursor ending on a whole file (deadline cut, files/count entry) starts after it.
     let start = if after.1 >= NOTHING_YET {
         files.partition_point(|f| f.path <= after.0)
@@ -285,6 +366,58 @@ pub(super) fn run(
     Ok(resp)
 }
 
+/// True when the pattern uses BRE's escaped alternation `\|` outside a character class.
+/// `a\\|b` (an escaped backslash then `|`) is a real alternation and is not flagged.
+fn has_bre_alternation(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let backslashes_before = |i: usize| {
+        let mut n = 0;
+        let mut j = i;
+        while j > 0 && chars[j - 1] == '\\' {
+            n += 1;
+            j -= 1;
+        }
+        n
+    };
+    let mut in_class = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_class {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == ']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' => {
+                if i + 1 < chars.len() && chars[i + 1] == '|' && backslashes_before(i + 1) % 2 == 1
+                {
+                    return true;
+                }
+                i += 2;
+            }
+            '[' if backslashes_before(i) % 2 == 0 => {
+                in_class = true;
+                i += 1;
+                if i < chars.len() && chars[i] == '^' {
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == ']' {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 fn globs(patterns: &[String]) -> Result<GlobSet, ErrorBody> {
     let mut set = GlobSetBuilder::new();
     for p in patterns {
@@ -306,6 +439,54 @@ struct How<'a> {
     skip_large: bool,
 }
 
+enum Blob {
+    Data(Arc<Vec<u8>>),
+    Binary,
+    Large,
+}
+
+/// git's buffer_is_binary: a NUL in the first 8000 bytes; `git grep -I` skips those.
+fn is_binary(data: &[u8]) -> bool {
+    data[..data.len().min(8000)].contains(&0)
+}
+
+/// Returns decompressed blob content from the LRU or the object database. Binary blobs are
+/// cached as a zero-length marker and never decompressed again (issue #46).
+fn load_blob(
+    engine: &Engine,
+    repo: &gix::Repository,
+    oid: ObjectId,
+    skip_large: bool,
+) -> Result<Blob, ErrorBody> {
+    if let Some(d) = engine.blobs.get(&oid) {
+        METRICS.blob_hits.inc();
+        if d.is_empty() {
+            return Ok(Blob::Binary);
+        }
+        return Ok(if skip_large && d.len() as u64 > LARGE {
+            Blob::Large
+        } else {
+            Blob::Data(d)
+        });
+    }
+    METRICS.blob_misses.inc();
+    if skip_large && repo.find_header(oid).map_err(internal)?.size() > LARGE {
+        return Ok(Blob::Large);
+    }
+    let d = Arc::new(repo.find_object(oid).map_err(internal)?.detach().data);
+    if is_binary(&d) {
+        engine.blobs.insert(oid, Arc::new(Vec::new()));
+        return Ok(Blob::Binary);
+    }
+    if skip_large && d.len() as u64 > LARGE {
+        return Ok(Blob::Large);
+    }
+    if d.len() as u64 <= engine.max_object {
+        engine.blobs.insert(oid, d.clone());
+    }
+    Ok(Blob::Data(d))
+}
+
 fn scan(
     engine: &Engine,
     repo: &gix::Repository,
@@ -313,31 +494,12 @@ fn scan(
     how: &How<'_>,
     f: &File,
 ) -> Result<Scanned, ErrorBody> {
-    let (mode, skip_large) = (how.mode, how.skip_large);
-    let data = match engine.blobs.get(&f.oid) {
-        Some(d) => {
-            METRICS.blob_hits.inc();
-            d
-        }
-        None => {
-            METRICS.blob_misses.inc();
-            if skip_large && repo.find_header(f.oid).map_err(internal)?.size() > LARGE {
-                return Ok(Scanned::Large);
-            }
-            let d = Arc::new(repo.find_object(f.oid).map_err(internal)?.detach().data);
-            if d.len() as u64 <= engine.max_object {
-                engine.blobs.insert(f.oid, d.clone());
-            }
-            d
-        }
+    let data = match load_blob(engine, repo, f.oid, how.skip_large)? {
+        Blob::Large => return Ok(Scanned::Large),
+        Blob::Binary => return Ok(Scanned::Entries(vec![])),
+        Blob::Data(d) => d,
     };
-    if skip_large && data.len() as u64 > LARGE {
-        return Ok(Scanned::Large);
-    }
-    // git's buffer_is_binary: a NUL in the first 8000 bytes; `git grep -I` skips those.
-    if data[..data.len().min(8000)].contains(&0) {
-        return Ok(Scanned::Entries(vec![]));
-    }
+    let mode = how.mode;
     let mut sink = Collect {
         path: &f.path,
         mode,
@@ -442,5 +604,113 @@ pub fn grep_all(repo: &Path, rev: &str, params: GrepParams) -> Result<(String, u
             Resume::Grep { path, line, .. } => after = (path, line),
             _ => unreachable!("grep cursor"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::admin::METRICS;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let o = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    #[test]
+    fn cgroup_limit_parsing() {
+        assert_eq!(cgroup_limit(Some("1073741824\n"), None), Some(1 << 30));
+        assert_eq!(cgroup_limit(Some("max\n"), None), None);
+        assert_eq!(cgroup_limit(Some("max"), Some("1073741824")), None);
+        assert_eq!(cgroup_limit(None, Some("1073741824\n")), Some(1 << 30));
+        assert_eq!(
+            cgroup_limit(None, Some("9223372036854771712\n")),
+            None,
+            "v1 unlimited sentinel"
+        );
+        assert_eq!(cgroup_limit(None, None), None, "missing files");
+        assert_eq!(
+            cgroup_limit(Some("536870912"), Some("1073741824")),
+            Some(536870912)
+        );
+    }
+
+    #[test]
+    fn bre_alternation_is_detected_only_outside_classes_and_when_unescaped() {
+        assert!(has_bre_alternation(r"foo\|bar"));
+        assert!(!has_bre_alternation(r"foo|bar"));
+        assert!(!has_bre_alternation(r"a\\|b"));
+        assert!(has_bre_alternation(r"a\\\|b"));
+        assert!(!has_bre_alternation(r"[\|]"));
+        assert!(!has_bre_alternation(r"[a\|b]"));
+        assert!(has_bre_alternation(r"[a]\|b"));
+        assert!(has_bre_alternation(r"\[\|"));
+        assert!(!has_bre_alternation("plain"));
+    }
+
+    #[test]
+    fn binary_blobs_are_cached_as_a_tiny_marker() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        git(work, &["init", "-q", "-b", "trunk"]);
+        let mut bin = b"hello".to_vec();
+        bin.resize(5000, b'x');
+        bin[10] = 0;
+        std::fs::write(work.join("bin"), &bin).unwrap();
+        git(work, &["add", "-A"]);
+        git(
+            work,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        let repo = gix::open(work).unwrap();
+        let tree = repo.head_commit().unwrap().tree().unwrap();
+        let oid = tree
+            .lookup_entry_by_path("bin")
+            .unwrap()
+            .unwrap()
+            .object_id();
+        let engine = Engine::new(1, Some(1 << 20), 8_000_000);
+
+        let misses = METRICS.blob_misses.get();
+        let hits = METRICS.blob_hits.get();
+        assert!(matches!(
+            load_blob(&engine, &repo, oid, true).unwrap(),
+            Blob::Binary
+        ));
+        assert_eq!(METRICS.blob_misses.get() - misses, 1);
+        assert!(engine.blobs.weight() <= 1, "binary marker only");
+
+        assert!(matches!(
+            load_blob(&engine, &repo, oid, true).unwrap(),
+            Blob::Binary
+        ));
+        assert_eq!(
+            METRICS.blob_misses.get() - misses,
+            1,
+            "no second decompress"
+        );
+        assert_eq!(METRICS.blob_hits.get() - hits, 1);
+        assert!(engine.blobs.weight() <= 1);
     }
 }

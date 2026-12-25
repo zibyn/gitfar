@@ -66,7 +66,7 @@ pub struct Cache {
     pub disk_budget: u64,
     #[serde(default = "default_disk_min_free", deserialize_with = "bytes")]
     pub disk_min_free: u64,
-    /// `None` = "auto" (1/4 of physical memory).
+    /// `None` = "auto" (1/4 of min(physical memory, cgroup limit)).
     #[serde(default, deserialize_with = "blob_lru")]
     pub blob_lru: Option<u64>,
     #[serde(default = "default_blob_lru_max_object", deserialize_with = "bytes")]

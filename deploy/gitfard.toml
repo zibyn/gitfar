@@ -18,7 +18,7 @@ log_format = "json"              # json | pretty
 [cache]
 disk_budget = "50GB"
 disk_min_free = "5GB"            # below this the cache is full: no new clones
-blob_lru = "auto"                # restart; auto = 1/4 of physical memory
+blob_lru = "auto"                # restart; auto = 1/4 of min(physical memory, cgroup limit)
 blob_lru_max_object = "8MB"
 branch_ttl = "60s"
 warm_wait = "20s"
