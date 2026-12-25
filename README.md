@@ -103,6 +103,7 @@ cargo test
 ## Documentation
 
 - [Deployment](docs/deploy.md) — image, configuration, TLS, tokens, monitoring
+- [Cross-repository search evaluation](research/tantivy-search-evaluation.md) — repeatable two-repo and synthetic 1,000-repo benchmark, real-sample format and gaps
 - [Design spec (v1)](docs/spec/v1.md)
 - [Architecture decisions](docs/adr/)
 - [Glossary](GLOSSARY.md)

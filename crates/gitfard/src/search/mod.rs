@@ -105,6 +105,51 @@ pub struct SearchStatus {
     pub excluded: BTreeMap<String, u64>,
 }
 
+/// One candidate segment identity used by the offline evaluation observation path. No scores or
+/// authorization state are exposed; this is not part of the HTTP or MCP contract.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ObservedCandidate {
+    pub repo: String,
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub symbol: Option<String>,
+    pub is_test: bool,
+}
+
+/// Result of one offline evaluation query: the ordinary client response plus the pre-rerank
+/// candidate list observed under the same authorization, filters and budgets.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SearchObservation {
+    pub response: SearchResponse,
+    pub pre_rerank: Vec<ObservedCandidate>,
+    pub literal_verified: usize,
+}
+
+/// Offline evaluation view of the active index and configured coverage. Aggregates only; never
+/// served on HTTP or MCP.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IndexEvaluationSummary {
+    pub state: String,
+    pub reason: Option<String>,
+    pub active_rules: String,
+    pub has_trigrams: bool,
+    pub configured_repos: usize,
+    pub indexed_repos: usize,
+    pub ready_repos: usize,
+    pub lagging_repos: usize,
+    pub not_ready_repos: usize,
+    pub files: u64,
+    pub segments: u64,
+    pub bytes: u64,
+    pub syntax_fallback_files: u64,
+    pub skipped: BTreeMap<String, u64>,
+    pub publish_lag_seconds: f64,
+    pub generation: Option<String>,
+    pub rollback_available: bool,
+    pub index_bytes: IndexUsage,
+}
+
 impl Search {
     pub fn new(root: PathBuf) -> Search {
         let cache_dir = root
@@ -341,6 +386,75 @@ impl Search {
             index_bytes,
             excluded,
         }
+    }
+}
+
+impl Search {
+    /// Offline evaluation summary of the active snapshot and configured repository readiness.
+    pub fn eval_summary(&self, cache: &Arc<RepoCache>) -> Result<IndexEvaluationSummary, String> {
+        let cfg = cache.config();
+        let status = self.status(cache);
+        let snap = self
+            .snapshot()
+            .ok_or_else(|| "no active search snapshot".to_owned())?;
+        let summary = snap.summary()?;
+        let active_rules = text::rules(snap.has_trigrams()).to_owned();
+        let configured = enabled_repos(&cfg);
+        let mut files = 0u64;
+        let mut segments = 0u64;
+        let mut bytes = 0u64;
+        let mut syntax_fallback_files = 0u64;
+        for st in summary.repo_states.values() {
+            files += st.stats.files();
+            segments += st.stats.segments();
+            bytes += st.stats.bytes();
+            syntax_fallback_files += st.stats.syntax_fallback_files();
+        }
+        let mut ready_repos = 0usize;
+        let mut lagging_repos = 0usize;
+        let mut not_ready_repos = 0usize;
+        for url in &configured {
+            let path = cache.path(url);
+            let usable = summary.repo_states.get(url).is_some_and(|st| {
+                st.rules == active_rules && index::commit_readable(&path, &st.commit)
+            });
+            if !usable {
+                not_ready_repos += 1;
+                continue;
+            }
+            let Some(st) = summary.repo_states.get(url) else {
+                not_ready_repos += 1;
+                continue;
+            };
+            let current = index::local_head(&path)
+                .ok()
+                .is_some_and(|head| same_commit(head, &st.commit));
+            if current {
+                ready_repos += 1;
+            } else {
+                lagging_repos += 1;
+            }
+        }
+        Ok(IndexEvaluationSummary {
+            state: status.state.to_owned(),
+            reason: status.reason.map(str::to_owned),
+            active_rules,
+            has_trigrams: snap.has_trigrams(),
+            configured_repos: configured.len(),
+            indexed_repos: summary.repo_states.len(),
+            ready_repos,
+            lagging_repos,
+            not_ready_repos,
+            files,
+            segments,
+            bytes,
+            syntax_fallback_files,
+            skipped: summary.skipped,
+            publish_lag_seconds: status.publish_lag_seconds,
+            generation: status.generation,
+            rollback_available: status.rollback_available,
+            index_bytes: status.index_bytes,
+        })
     }
 }
 
@@ -1126,7 +1240,7 @@ pub async fn run(
 ) -> Result<SearchResponse, gitfar_proto::ErrorBody> {
     let start = Instant::now();
     let requested_mode = req.mode().name();
-    let res = run_inner(config, cache, token, req).await;
+    let res = run_inner(config, cache, token, req, false).await;
     let elapsed = start.elapsed();
     let code = match &res {
         Ok(_) => "ok".to_owned(),
@@ -1202,9 +1316,40 @@ pub async fn run(
     res.map(|o| o.response)
 }
 
+/// Offline evaluation entry point: executes exactly the same authorized, validated and
+/// budgeted query path as [`run`], returning the client response together with pre-rerank
+/// candidate identities for offline Recall@80. No HTTP or MCP contract changes and no new
+/// bypass: authorization, scope and candidate/output budgets are unchanged.
+pub async fn observe(
+    config: &ConfigHandle,
+    cache: &Arc<RepoCache>,
+    token: &TokenCtx,
+    req: SearchRequest,
+) -> Result<SearchObservation, gitfar_proto::ErrorBody> {
+    let outcome = run_inner(config, cache, token, req, true).await?;
+    let pre_rerank = outcome
+        .pre_rerank
+        .into_iter()
+        .map(|d| ObservedCandidate {
+            repo: d.repo,
+            path: d.path,
+            start_line: d.start_line,
+            end_line: d.end_line,
+            symbol: d.symbol,
+            is_test: d.is_test,
+        })
+        .collect();
+    Ok(SearchObservation {
+        response: outcome.response,
+        pre_rerank,
+        literal_verified: outcome.literal_verified,
+    })
+}
+
 struct RunOutcome {
     response: SearchResponse,
     literal_verified: usize,
+    pre_rerank: Vec<index::HitDoc>,
 }
 
 fn coverage_name(c: SearchCoverage) -> &'static str {
@@ -1437,6 +1582,7 @@ async fn run_inner(
     cache: &Arc<RepoCache>,
     token: &TokenCtx,
     req: SearchRequest,
+    observe: bool,
 ) -> Result<RunOutcome, gitfar_proto::ErrorBody> {
     let cfg = config.current();
     if !cfg.search.is_enabled() {
@@ -1466,6 +1612,7 @@ async fn run_inner(
         return Ok(RunOutcome {
             response: empty_response(route, SearchCoverage::Ready),
             literal_verified: 0,
+            pre_rerank: Vec::new(),
         });
     }
 
@@ -1503,23 +1650,36 @@ async fn run_inner(
         return Ok(RunOutcome {
             response: empty_response(route, SearchCoverage::NotReady),
             literal_verified: 0,
+            pre_rerank: Vec::new(),
         });
     }
 
     let search = cache.search_index().clone();
     let configured_trigrams = cfg.search.trigrams;
-    let (response, literal_verified) = tokio::task::spawn_blocking(move || {
+    let (response, literal_verified, pre_rerank) = tokio::task::spawn_blocking(move || {
         let Some(snap) = search.snapshot() else {
             check_literal_capability(&prepared, false, configured_trigrams)?;
-            return Ok((empty_response(route, SearchCoverage::NotReady), 0));
+            return Ok((
+                empty_response(route, SearchCoverage::NotReady),
+                0,
+                Vec::new(),
+            ));
         };
-        search_snapshot(&snap, &targets, &items, &prepared, configured_trigrams)
+        search_snapshot(
+            &snap,
+            &targets,
+            &items,
+            &prepared,
+            configured_trigrams,
+            observe,
+        )
     })
     .await
     .map_err(internal)??;
     Ok(RunOutcome {
         response,
         literal_verified,
+        pre_rerank,
     })
 }
 
@@ -1545,7 +1705,8 @@ fn search_snapshot(
     items: &[RepoItem],
     prepared: &Prepared,
     configured_trigrams: bool,
-) -> Result<(SearchResponse, usize), gitfar_proto::ErrorBody> {
+    observe: bool,
+) -> Result<(SearchResponse, usize, Vec<index::HitDoc>), gitfar_proto::ErrorBody> {
     check_literal_capability(prepared, snap.has_trigrams(), configured_trigrams)?;
     let serving_rules = text::rules(snap.has_trigrams());
     let mut usable: BTreeMap<String, String> = BTreeMap::new();
@@ -1583,26 +1744,33 @@ fn search_snapshot(
     let mut hits = Vec::new();
     let mut warnings = Vec::new();
     let mut docs = Vec::new();
+    let mut pre_rerank = Vec::new();
     let mut glossary_only = false;
     let mut literal_truncated = false;
     let mut literal_verified = 0;
     let mut route = prepared.initial_route();
     if !usable.is_empty() {
-        let input = |matcher: QueryMatcher| QueryInput {
-            repos: usable.keys().cloned().collect(),
-            matcher,
-            lang: prepared.lang.clone(),
-            path_prefix: prepared.path_prefix.clone(),
-            prefer_tests: prepared.prefer_tests,
+        let run_query = |matcher: QueryMatcher| {
+            let q = QueryInput {
+                repos: usable.keys().cloned().collect(),
+                matcher,
+                lang: prepared.lang.clone(),
+                path_prefix: prepared.path_prefix.clone(),
+                prefer_tests: prepared.prefer_tests,
+            };
+            if observe {
+                snap.search_observed(&q)
+            } else {
+                snap.search(&q)
+            }
         };
         match prepared.requested {
             SearchMode::Auto => {
                 if prepared.auto_primary == SearchMode::Words {
-                    let r = snap
-                        .search(&input(prepared.words_matcher.clone()))
-                        .map_err(internal)?;
+                    let r = run_query(prepared.words_matcher.clone()).map_err(internal)?;
                     route = SearchMode::Words;
                     glossary_only = r.glossary_only;
+                    pre_rerank = r.pre_rerank;
                     docs = r.docs;
                 } else {
                     let primary_matcher = if prepared.auto_primary == SearchMode::Definition {
@@ -1610,41 +1778,38 @@ fn search_snapshot(
                     } else {
                         prepared.token_matcher.clone()
                     };
-                    let first = snap.search(&input(primary_matcher)).map_err(internal)?;
+                    let first = run_query(primary_matcher).map_err(internal)?;
                     if first.docs.is_empty() {
-                        let second = snap
-                            .search(&input(prepared.words_matcher.clone()))
-                            .map_err(internal)?;
+                        let second = run_query(prepared.words_matcher.clone()).map_err(internal)?;
                         warnings.push(SearchWarning::AutoFallback);
                         route = SearchMode::Words;
                         glossary_only = second.glossary_only;
+                        pre_rerank = second.pre_rerank;
                         docs = second.docs;
                     } else {
                         route = prepared.auto_primary;
+                        pre_rerank = first.pre_rerank;
                         docs = first.docs;
                     }
                 }
             }
             SearchMode::Token => {
-                let r = snap
-                    .search(&input(prepared.token_matcher.clone()))
-                    .map_err(internal)?;
+                let r = run_query(prepared.token_matcher.clone()).map_err(internal)?;
                 route = SearchMode::Token;
+                pre_rerank = r.pre_rerank;
                 docs = r.docs;
             }
             SearchMode::Definition => {
-                let r = snap
-                    .search(&input(prepared.definition_matcher.clone()))
-                    .map_err(internal)?;
+                let r = run_query(prepared.definition_matcher.clone()).map_err(internal)?;
                 route = SearchMode::Definition;
+                pre_rerank = r.pre_rerank;
                 docs = r.docs;
             }
             SearchMode::Words => {
-                let r = snap
-                    .search(&input(prepared.words_matcher.clone()))
-                    .map_err(internal)?;
+                let r = run_query(prepared.words_matcher.clone()).map_err(internal)?;
                 route = SearchMode::Words;
                 glossary_only = r.glossary_only;
+                pre_rerank = r.pre_rerank;
                 docs = r.docs;
             }
             SearchMode::Literal => {
@@ -1652,10 +1817,9 @@ fn search_snapshot(
                     .literal_matcher
                     .clone()
                     .ok_or_else(|| internal("literal query missing"))?;
-                let r = snap
-                    .search(&input(QueryMatcher::Literal(q)))
-                    .map_err(internal)?;
+                let r = run_query(QueryMatcher::Literal(q)).map_err(internal)?;
                 route = SearchMode::Literal;
+                pre_rerank = r.pre_rerank;
                 docs = r.docs;
                 literal_truncated = r.literal_truncated;
                 literal_verified = r.literal_verified;
@@ -1721,6 +1885,7 @@ fn search_snapshot(
             },
         },
         literal_verified,
+        pre_rerank,
     ))
 }
 

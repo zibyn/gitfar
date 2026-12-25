@@ -174,3 +174,55 @@ claude mcp add --transport http gitfar https://gitfar.example.com/mcp \
 ```
 
 然后让 Claude 在 `https://github.com/acme/repo` 里 grep 一个符号。首次请求某仓库可能返回 `repo_warming`（正在克隆），稍后重试即可。
+
+## 9. 跨仓检索评测（工单 12）
+
+评测入口与结果见 [research/tantivy-search-evaluation.md](../research/tantivy-search-evaluation.md)。它离线运行在临时目录中的本地 `file://` 裸上游上，不访问网络、不覆盖 `bench/`、不提交索引或私有语料，也不修改生产配置。先在小型双仓夹具上核对 HTTP、CLI、MCP、补读、授权收紧、增量发布、回退与原 `grep`，再在隔离目录生成 1,000 个合成裸仓库做容量、更新与三元组开关对照：
+
+```sh
+cargo build --release --locked -p gitfar -p gitfard
+cargo test --release --locked -p gitfard --test search_eval -- --ignored --nocapture --test-threads=1
+```
+
+原始脱敏测量写到临时目录（可用 `GITFAR_EVAL_OUT` 指定）；`--nocapture` 输出每阶段指标、失败结论与 `verdict`。合成结果只用于验证机制与相对成本，**不能**代表真实语料检索质量或生产容量；报告单独列出真实样本表与未验证项，并给出基于实测的 `trigrams` 建议（当前不自动修改配置）。
+
+### 真实样本输入格式
+
+真实标注语料由管理员另行提供；建议清单格式为 JSON（本仓库和本次运行不含真实样本，评测输出中对应表保持“未运行”并列出缺口；接入真实语料时按下列字段与同一指标口径运行）：
+
+```json
+{
+  "upstream_base": "file:///abs/path/to/bare-root/",
+  "repos": [
+    {"url": "example.com/team/repo-a", "commit": "<40-hex fixed commit>"}
+  ],
+  "glossary": {"refund": ["退款"], "retry": ["重试"]},
+  "scope": ["example.com/team"],
+  "queries": [
+    {
+      "id": "q-refund-retry",
+      "category": "chinese_question",
+      "mode": "auto",
+      "query": "退款失败如何重试",
+      "k": 8,
+      "targets": [
+        {
+          "repo": "example.com/team/repo-a",
+          "commit": "<40-hex>",
+          "path": "src/billing.rs",
+          "symbol": "refund_failure_retry",
+          "start_line": 12,
+          "end_line": 18
+        }
+      ]
+    }
+  ]
+}
+```
+
+约定：
+
+- `upstream_base` 下按 `<规范 URL>.git` 布局放置固定提交的裸仓库；凭据不进入清单，评测只用本地 `file://` 上游。
+- `queries[].targets` 固定到仓库、完整提交 SHA、路径及符号或行范围；单查询多目标先算覆盖比例再平均。`mode`、`repos`、`lang`、`path_prefix`、`prefer` 省略时与公开 `SearchRequest` 默认一致。
+- 同一清单与提交分别评测 `trigrams=false` 与 `trigrams=true`，并沿用报告中的 Hit@8、MRR@8、离线重排前 Recall@80、截断率、零结果/不支持/错误/复核计数与直接 Git 核对口径。
+- 只提交脱敏汇总；真实查询、仓库名和路径是否可写入报告由语料提供者决定。

@@ -307,6 +307,7 @@ pub struct QueryInput {
     pub prefer_tests: Option<bool>,
 }
 
+#[derive(Clone)]
 pub struct HitDoc {
     pub repo: String,
     pub path: String,
@@ -323,12 +324,34 @@ pub struct HitDoc {
 
 pub struct SearchResult {
     pub docs: Vec<HitDoc>,
+    /// Offline evaluation only: candidates before final reranking/output budgeting. For words
+    /// this is the raw top-80 pool before duplicate collapse, test preference and same-file
+    /// postponement; for other modes it is the sorted/verified candidate list.
+    pub pre_rerank: Vec<HitDoc>,
     /// The strict query had zero hits and glossary concepts were executed instead.
     pub glossary_only: bool,
     /// Literal candidates had at least one more document than could be verified.
     pub literal_truncated: bool,
     /// Literal candidates actually inspected by verbatim verification.
     pub literal_verified: usize,
+}
+
+impl Stats {
+    pub fn files(&self) -> u64 {
+        self.files
+    }
+
+    pub fn segments(&self) -> u64 {
+        self.segments
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn syntax_fallback_files(&self) -> u64 {
+        self.syntax_fallback
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -1266,10 +1289,16 @@ impl Snapshot {
     /// Fetches one extra candidate to detect truncation, verifies at most the base pool size
     /// against the exact case-sensitive query text, and reports whether an extra candidate
     /// existed. Shared by every literal prefilter (including future trigram support).
-    fn search_literal(&self, input: &QueryInput, q: &LiteralQuery) -> Result<SearchResult, String> {
+    fn search_literal(
+        &self,
+        input: &QueryInput,
+        q: &LiteralQuery,
+        observe: bool,
+    ) -> Result<SearchResult, String> {
         let Some(query) = self.literal_query(input, q)? else {
             return Ok(SearchResult {
                 docs: Vec::new(),
+                pre_rerank: Vec::new(),
                 glossary_only: false,
                 literal_truncated: false,
                 literal_verified: 0,
@@ -1322,12 +1351,13 @@ impl Snapshot {
         });
         let literal_truncated = hits.len() > gitfar_proto::SEARCH_CANDIDATE_POOL;
         let literal_verified = hits.len().min(gitfar_proto::SEARCH_CANDIDATE_POOL);
-        let docs = hits
+        let docs: Vec<HitDoc> = hits
             .into_iter()
             .take(gitfar_proto::SEARCH_CANDIDATE_POOL)
             .filter(|d| d.snippet.contains(&q.text))
             .collect();
         Ok(SearchResult {
+            pre_rerank: if observe { docs.clone() } else { Vec::new() },
             docs,
             glossary_only: false,
             literal_truncated,
@@ -1408,6 +1438,23 @@ impl Snapshot {
         input: &QueryInput,
         concepts: &[Vec<String>],
         phrase: Option<&[String]>,
+        observe: bool,
+    ) -> Result<(Vec<HitDoc>, Vec<HitDoc>), String> {
+        let raw = self.search_words_pool(input, concepts, phrase)?;
+        if observe {
+            let reranked = self.rerank_words(raw.clone(), input.prefer_tests);
+            Ok((raw, reranked))
+        } else {
+            let reranked = self.rerank_words(raw, input.prefer_tests);
+            Ok((Vec::new(), reranked))
+        }
+    }
+
+    fn search_words_pool(
+        &self,
+        input: &QueryInput,
+        concepts: &[Vec<String>],
+        phrase: Option<&[String]>,
     ) -> Result<Vec<HitDoc>, String> {
         let Some(q) = self.words_query(input, concepts, phrase) else {
             return Ok(Vec::new());
@@ -1444,7 +1491,7 @@ impl Snapshot {
                 exact: false,
             });
         }
-        Ok(self.rerank_words(hits, input.prefer_tests))
+        Ok(hits)
     }
 
     /// Reranks already-authorized candidates: same-repo identical bodies collapse, tests carry
@@ -1504,22 +1551,35 @@ impl Snapshot {
 
     /// One Searcher serves filtering, matching and hit metadata for the whole query.
     pub fn search(&self, input: &QueryInput) -> Result<SearchResult, String> {
+        self.search_inner(input, false)
+    }
+
+    /// Offline evaluation variant of [`Snapshot::search`] that also retains the pre-rerank
+    /// candidate pool. Production queries call [`Snapshot::search`] and pay no extra clones.
+    pub fn search_observed(&self, input: &QueryInput) -> Result<SearchResult, String> {
+        self.search_inner(input, true)
+    }
+
+    fn search_inner(&self, input: &QueryInput, observe: bool) -> Result<SearchResult, String> {
         if input.repos.is_empty() {
             return Ok(SearchResult {
                 docs: Vec::new(),
+                pre_rerank: Vec::new(),
                 glossary_only: false,
                 literal_truncated: false,
                 literal_verified: 0,
             });
         }
         if let QueryMatcher::Literal(q) = &input.matcher {
-            return self.search_literal(input, q);
+            return self.search_literal(input, q, observe);
         }
         if let QueryMatcher::Words(w) = &input.matcher {
-            let strict = self.search_words(input, &w.concepts, w.phrase.as_deref())?;
+            let (strict_pool, strict) =
+                self.search_words(input, &w.concepts, w.phrase.as_deref(), observe)?;
             if !strict.is_empty() {
                 return Ok(SearchResult {
                     docs: strict,
+                    pre_rerank: strict_pool,
                     glossary_only: false,
                     literal_truncated: false,
                     literal_verified: 0,
@@ -1528,14 +1588,16 @@ impl Snapshot {
             if w.glossary_concepts.is_empty() {
                 return Ok(SearchResult {
                     docs: Vec::new(),
+                    pre_rerank: Vec::new(),
                     glossary_only: false,
                     literal_truncated: false,
                     literal_verified: 0,
                 });
             }
-            let docs = self.search_words(input, &w.glossary_concepts, None)?;
+            let (pool, docs) = self.search_words(input, &w.glossary_concepts, None, observe)?;
             return Ok(SearchResult {
                 docs,
+                pre_rerank: pool,
                 glossary_only: true,
                 literal_truncated: false,
                 literal_verified: 0,
@@ -1544,6 +1606,7 @@ impl Snapshot {
         let Some(q) = self.basic_query(input) else {
             return Ok(SearchResult {
                 docs: Vec::new(),
+                pre_rerank: Vec::new(),
                 glossary_only: false,
                 literal_truncated: false,
                 literal_verified: 0,
@@ -1614,6 +1677,7 @@ impl Snapshot {
                 .then_with(|| a.start_line.cmp(&b.start_line))
         });
         Ok(SearchResult {
+            pre_rerank: if observe { hits.clone() } else { Vec::new() },
             docs: hits,
             glossary_only: false,
             literal_truncated: false,
