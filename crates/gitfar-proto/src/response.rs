@@ -61,3 +61,50 @@ pub type ListResponse = Response<NoMeta>;
 pub type LogResponse = Response<NoMeta>;
 pub type ShowResponse = Response<NoMeta>;
 pub type BlameResponse = Response<NoMeta>;
+
+/// The response of any primitive, serialized to the same object as its inner `Response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum PrimitiveResponse {
+    Read(ReadResponse),
+    Grep(GrepResponse),
+    List(ListResponse),
+    Log(LogResponse),
+    Show(ShowResponse),
+    Blame(BlameResponse),
+}
+
+macro_rules! with_response {
+    ($self:expr, $response:ident => $body:expr) => {
+        match $self {
+            Self::Read($response) => $body,
+            Self::Grep($response) => $body,
+            Self::List($response) => $body,
+            Self::Log($response) => $body,
+            Self::Show($response) => $body,
+            Self::Blame($response) => $body,
+        }
+    };
+}
+
+impl PrimitiveResponse {
+    pub fn text(&self) -> &str {
+        with_response!(self, r => &r.text)
+    }
+
+    pub fn resolved_commit(&self) -> &str {
+        with_response!(self, r => &r.resolved_commit)
+    }
+
+    pub fn truncated(&self) -> bool {
+        with_response!(self, r => r.truncated)
+    }
+
+    pub fn truncated_reason(&self) -> Option<TruncatedReason> {
+        with_response!(self, r => r.truncated_reason)
+    }
+
+    pub fn next(&self) -> Option<&str> {
+        with_response!(self, r => r.next.as_deref())
+    }
+}
