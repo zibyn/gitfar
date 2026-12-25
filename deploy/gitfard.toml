@@ -32,6 +32,11 @@ cooldown_initial = "30s"
 cooldown_max = "15m"
 negative_cache_ttl = "5m"
 
+# Cross-repository search (`POST /v2/search_code`). Disabled while repos is empty;
+# only entries that are also in warm_list and authorized by the allowlist are indexed.
+[search]
+repos = []
+
 # Credential for private repos under a prefix: literal | env:VAR | file:/path
 # [[credentials]]
 # prefix = "github.com/acme"

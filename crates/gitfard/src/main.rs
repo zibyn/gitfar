@@ -168,7 +168,9 @@ async fn main() -> ExitCode {
         tokio::select! {
             _ = hup.recv() => {
                 // reload() logs its own outcome; failure keeps the old config.
-                let _ = handle.reload();
+                if handle.reload().is_ok() {
+                    cache.schedule_search_reconcile();
+                }
             }
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,

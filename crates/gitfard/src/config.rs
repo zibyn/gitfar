@@ -29,6 +29,24 @@ pub struct Config {
     pub credentials: Vec<Credential>,
     #[serde(default)]
     pub client_tokens: Vec<ClientToken>,
+    #[serde(default)]
+    pub search: SearchConfig,
+}
+
+/// Cross-repository search is enabled only when `[search].repos` is non-empty.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchConfig {
+    /// Canonical URLs of repositories to index; only entries also in `warm_list` and authorised
+    /// by the allowlist/denylist are indexed.
+    #[serde(default)]
+    pub repos: Vec<String>,
+}
+
+impl SearchConfig {
+    pub fn is_enabled(&self) -> bool {
+        !self.repos.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -211,6 +229,7 @@ impl Config {
         canonicalize_all(&mut c.allowlist, "allowlist")?;
         canonicalize_all(&mut c.denylist, "denylist")?;
         canonicalize_all(&mut c.warm_list, "warm_list")?;
+        canonicalize_all(&mut c.search.repos, "search.repos")?;
         for t in &mut c.client_tokens {
             if let Some(scope) = &mut t.scope {
                 canonicalize_all(scope, &format!("client_tokens {:?} scope", t.id))?;

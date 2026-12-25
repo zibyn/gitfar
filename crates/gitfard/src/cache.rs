@@ -53,6 +53,7 @@ pub struct RepoCache {
     /// One 淘汰 pass at a time, so concurrent passes don't each evict for the same overrun.
     evicting: tokio::sync::Mutex<()>,
     upstream: UpstreamLimits,
+    search: crate::search::Search,
 }
 
 /// The repository access basis of one request: the credential picked by config `authorize` (or
@@ -163,6 +164,7 @@ impl RepoCache {
         }
         fs::create_dir_all(&tmp)?;
         fs::create_dir_all(dir.join("repos"))?;
+        let search = crate::search::Search::new(crate::search::index_root(dir));
         Ok(RepoCache {
             root: dir.to_owned(),
             _lock: lock,
@@ -174,7 +176,13 @@ impl RepoCache {
             upstream: UpstreamLimits::new(config.clone()),
             config,
             evicting: tokio::sync::Mutex::default(),
+            search,
         })
+    }
+
+    /// Cross-repository search index state owned by this cache.
+    pub fn search_index(&self) -> &crate::search::Search {
+        &self.search
     }
 
     /// Periodic housekeeping (main calls it every minute with the local minute of day): 淘汰 down
@@ -186,6 +194,19 @@ impl RepoCache {
         self.pump(&mut self.state.lock().unwrap());
         if cfg.cache.maintenance_window.contains(now_minute) {
             self.maintain(&cfg).await;
+        }
+        crate::search::reconcile(self).await;
+    }
+
+    /// Schedules a local-only search index reconciliation when search is enabled. Safe to call
+    /// from sync or async contexts: without a runtime or with `[search].repos` empty it is a no-op.
+    pub fn schedule_search_reconcile(self: &Arc<Self>) {
+        if !self.config().search.is_enabled() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let this = self.clone();
+            handle.spawn(async move { crate::search::reconcile(&this).await });
         }
     }
 
@@ -279,6 +300,7 @@ impl RepoCache {
                 tokio::spawn(async move { this.refresh(&url, cred.as_ref()).await });
             }
         }
+        self.schedule_search_reconcile();
     }
 
     /// Returns the cached repo's path, cloning it first if needed and waiting up to `wait`
@@ -507,6 +529,9 @@ impl RepoCache {
                 a.invalid = true;
             }
         });
+        if res.is_ok() {
+            self.schedule_search_reconcile();
+        }
     }
 
     /// Points HEAD at the upstream default branch, which a fetch alone never moves (§4.5).
@@ -644,6 +669,7 @@ impl RepoCache {
                     this.pump(&mut st);
                 }
                 job.done.send_replace(Some(res));
+                this.schedule_search_reconcile();
                 this.evict().await;
             });
         }
@@ -779,7 +805,7 @@ impl RepoCache {
         fs::rename(tmp, &dst).map_err(GitError::msg)
     }
 
-    fn config(&self) -> Arc<Config> {
+    pub(crate) fn config(&self) -> Arc<Config> {
         self.config.current()
     }
 

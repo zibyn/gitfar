@@ -8,5 +8,6 @@ pub mod exec;
 pub mod git;
 pub mod http;
 pub mod mcp;
+pub mod search;
 pub mod token;
 pub mod upstream;
