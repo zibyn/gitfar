@@ -37,6 +37,18 @@ pub fn extract(lang: &str, text: &str) -> Option<Extraction> {
         "python" => Some(python::extract(text)),
         "go" => Some(go::extract(text)),
         "java" => Some(java::extract(text)),
+        "javascript" => Some(ecmascript::extract(
+            tree_sitter_javascript::LANGUAGE.into(),
+            text,
+        )),
+        "typescript" => Some(ecmascript::extract(
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            text,
+        )),
+        "tsx" => Some(ecmascript::extract(
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+            text,
+        )),
         _ => None,
     }
 }
@@ -804,6 +816,256 @@ mod java {
             if d.kind() != "block_comment" {
                 continue;
             }
+            let raw = node_text(*d, text).trim();
+            if let Some(rest) = raw.strip_prefix("/**").and_then(|r| r.strip_suffix("*/")) {
+                for line in rest.lines() {
+                    lines.push(line.trim().trim_start_matches('*').trim().to_owned());
+                }
+            }
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    fn node_text<'a>(node: Node, text: &'a str) -> &'a str {
+        node_text_opt(node, text).unwrap_or("")
+    }
+
+    fn node_text_opt<'a>(node: Node, text: &'a str) -> Option<&'a str> {
+        text.get(node.byte_range())
+    }
+}
+
+mod ecmascript {
+    use super::*;
+
+    pub fn extract(language: tree_sitter::Language, text: &str) -> Extraction {
+        let mut parser = tree_sitter::Parser::new();
+        if parser.set_language(&language).is_err() {
+            return Extraction {
+                definitions: Vec::new(),
+                unreliable: true,
+            };
+        }
+        let Some(tree) = parser.parse(text, None) else {
+            return Extraction {
+                definitions: Vec::new(),
+                unreliable: true,
+            };
+        };
+        let root = tree.root_node();
+        let unreliable = root.has_error();
+        let mut definitions = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "function_declaration" | "generator_function_declaration" | "method_definition" => {
+                    if (node.kind() != "method_definition" || is_class_method(node))
+                        && node.child_by_field_name("body").is_some()
+                        && is_reliable(node)
+                    {
+                        if let Some(def) = definition(node, text) {
+                            definitions.push(def);
+                        }
+                    }
+                    // Nested functions and callbacks belong to the outer definition block.
+                    continue;
+                }
+                "variable_declarator" => {
+                    if let Some((primary, arrow)) = arrow_binding(node) {
+                        if is_reliable(arrow) {
+                            if let Some(def) = binding_definition(node, arrow, primary, text) {
+                                definitions.push(def);
+                            }
+                        }
+                    }
+                    // Only identifier-bound arrow functions are definitions; initialisers,
+                    // function expressions and object literals are not traversed for definitions.
+                    continue;
+                }
+                "function_expression" | "generator_function" | "arrow_function" => continue,
+                _ => {}
+            }
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+        }
+        definitions.sort_by_key(|d| (d.start_line, d.end_line, d.start_byte));
+        Extraction {
+            definitions,
+            unreliable,
+        }
+    }
+
+    fn is_reliable(node: Node) -> bool {
+        if node.has_error() || node.is_error() || node.is_missing() {
+            return false;
+        }
+        let mut parent = node.parent();
+        while let Some(p) = parent {
+            if p.is_error() || p.is_missing() {
+                return false;
+            }
+            parent = p.parent();
+        }
+        true
+    }
+
+    /// Class methods only: object-literal and interface methods are not class methods.
+    fn is_class_method(node: Node) -> bool {
+        let Some(class_body) = node.parent() else {
+            return false;
+        };
+        if class_body.kind() != "class_body" {
+            return false;
+        }
+        class_body.parent().is_some_and(|class| {
+            matches!(
+                class.kind(),
+                "class" | "class_declaration" | "abstract_class_declaration"
+            )
+        })
+    }
+
+    /// `(spanning statement, arrow function)` for `const name = (...) => ...`.
+    fn arrow_binding<'a>(node: Node<'a>) -> Option<(Node<'a>, Node<'a>)> {
+        let name = node.child_by_field_name("name")?;
+        if name.kind() != "identifier" {
+            return None;
+        }
+        let value = node.child_by_field_name("value")?;
+        if value.kind() != "arrow_function" {
+            return None;
+        }
+        let declaration = node.parent()?;
+        if !matches!(
+            declaration.kind(),
+            "lexical_declaration" | "variable_declaration"
+        ) {
+            return None;
+        }
+        let mut primary = declaration;
+        if let Some(parent) = primary.parent() {
+            if parent.kind() == "export_statement"
+                && parent.child_by_field_name("declaration") == Some(primary)
+            {
+                primary = parent;
+            }
+        }
+        Some((primary, value))
+    }
+
+    fn definition(node: Node, text: &str) -> Option<Definition> {
+        let name = node_text(node.child_by_field_name("name")?, text).to_owned();
+        let owner = owner_of(node, text);
+        let primary = outer_statement(node);
+        let decorations = leading_decorations(primary);
+        let (start_byte, start_line) = match decorations.first() {
+            Some(first) => (first.start_byte(), first.start_position().row as u32 + 1),
+            None => (
+                primary.start_byte(),
+                primary.start_position().row as u32 + 1,
+            ),
+        };
+        Some(Definition {
+            name,
+            owner,
+            doc: comment_doc(&decorations, text),
+            is_test: false,
+            start_byte,
+            end_byte: node.end_byte(),
+            start_line,
+            end_line: node.end_position().row as u32 + 1,
+        })
+    }
+
+    fn binding_definition(
+        declarator: Node,
+        arrow: Node,
+        primary: Node,
+        text: &str,
+    ) -> Option<Definition> {
+        let name = node_text(declarator.child_by_field_name("name")?, text).to_owned();
+        let owner = owner_of(declarator, text);
+        let decorations = leading_decorations(primary);
+        let (start_byte, start_line) = match decorations.first() {
+            Some(first) => (first.start_byte(), first.start_position().row as u32 + 1),
+            None => (
+                primary.start_byte(),
+                primary.start_position().row as u32 + 1,
+            ),
+        };
+        Some(Definition {
+            name,
+            owner,
+            doc: comment_doc(&decorations, text),
+            is_test: false,
+            start_byte,
+            end_byte: arrow.end_byte(),
+            start_line,
+            end_line: arrow.end_position().row as u32 + 1,
+        })
+    }
+
+    /// `const name = arrow` inside a class field is owned by that class.
+    fn owner_of(node: Node, text: &str) -> Option<String> {
+        let mut parent = node.parent();
+        while let Some(p) = parent {
+            match p.kind() {
+                "class" | "class_declaration" | "abstract_class_declaration" => {
+                    return p
+                        .child_by_field_name("name")
+                        .and_then(|n| node_text_opt(n, text).map(str::to_owned));
+                }
+                "method_definition"
+                | "function_declaration"
+                | "generator_function_declaration"
+                | "function_expression" => return None,
+                _ => {}
+            }
+            parent = p.parent();
+        }
+        None
+    }
+
+    fn outer_statement(node: Node) -> Node {
+        match node.parent() {
+            Some(parent)
+                if parent.kind() == "export_statement"
+                    && parent.child_by_field_name("declaration") == Some(node) =>
+            {
+                parent
+            }
+            _ => node,
+        }
+    }
+
+    fn leading_decorations<'a>(node: Node<'a>) -> Vec<Node<'a>> {
+        let mut out = Vec::new();
+        let mut current = node;
+        while let Some(prev) = current.prev_named_sibling() {
+            if prev.kind() != "comment" {
+                break;
+            }
+            let contiguous = (prev.end_position().row == current.start_position().row
+                && prev.end_position().column == 0)
+                || prev.end_position().row + 1 == current.start_position().row;
+            if !contiguous || prev.start_position().column > node.start_position().column {
+                break;
+            }
+            out.push(prev);
+            current = prev;
+        }
+        out.reverse();
+        out
+    }
+
+    fn comment_doc(decorations: &[Node], text: &str) -> Option<String> {
+        let mut lines = Vec::new();
+        for d in decorations {
             let raw = node_text(*d, text).trim();
             if let Some(rest) = raw.strip_prefix("/**").and_then(|r| r.strip_suffix("*/")) {
                 for line in rest.lines() {
