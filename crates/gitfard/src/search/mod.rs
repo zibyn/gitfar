@@ -1,6 +1,8 @@
-//! Cross-repository search: shared server entry point, index publication and HTTP/MCP contract.
+//! Cross-repository search: shared server entry point, index publication, side-by-side
+//! generation rebuild/switch/rollback, resource limits and HTTP/MCP contract.
 
 mod index;
+mod ops;
 mod syntax;
 mod text;
 
@@ -9,7 +11,7 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
 use tokio::sync::watch;
@@ -26,15 +28,19 @@ use crate::cache::{Readiness, RepoCache};
 use crate::config::{Config, ConfigHandle};
 use crate::http::TokenCtx;
 use index::{
-    DefinitionQuery, Engine, LiteralQuery, QueryInput, QueryMatcher, Snapshot, WordsQuery,
+    DefinitionQuery, Engine, LiteralQuery, OpenExisting, QueryInput, QueryMatcher, Snapshot,
+    WordsQuery, WriterLimits,
 };
+pub use ops::{index_usage, IndexUsage};
 
 /// Rendered plain text (hit headers, snippets and diagnostics footer) is capped at 64 KiB.
 const SEARCH_PLAIN_BYTE_BUDGET: usize = 64 * 1024;
 /// Reserved before snippets so routing and warning diagnostics always fit.
 const DIAGNOSTICS_RESERVE_BYTES: usize = 512;
 
-/// Root of the persistent, independent index directory (`<cache_dir>/search`).
+/// Root of the persistent, independent index directory (`<cache_dir>/search`). It may be a
+/// symlink to one of the generation directories under `search.generations/`, never inside
+/// `repos/` or the startup-wiped `tmp/`.
 pub fn index_root(cache_dir: &Path) -> PathBuf {
     cache_dir.join("search")
 }
@@ -47,11 +53,14 @@ pub struct Search {
 
 struct SearchInner {
     root: PathBuf,
+    cache_dir: PathBuf,
     engine: index::Shared,
     snapshot: ArcSwapOption<Snapshot>,
     queue: Mutex<Queue>,
     idle: watch::Sender<bool>,
     was_enabled: AtomicBool,
+    runtime: Mutex<Runtime>,
+    created_at: SystemTime,
 }
 
 #[derive(Default)]
@@ -61,28 +70,71 @@ struct Queue {
     running: bool,
 }
 
+#[derive(Default)]
+struct Runtime {
+    building: Option<&'static str>,
+    paused_reason: Option<&'static str>,
+    last_success: Option<SystemTime>,
+    last_error: Option<&'static str>,
+}
+
 enum Work {
     Full,
     Repo(String),
 }
 
+/// Observable search index lifecycle exposed on the admin port.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SearchStatus {
+    pub state: &'static str,
+    pub reason: Option<&'static str>,
+    pub enabled: bool,
+    pub building: bool,
+    pub rebuild_reason: Option<&'static str>,
+    pub queue_depth: usize,
+    pub running: bool,
+    pub indexed_repos: usize,
+    pub lagging_repos: usize,
+    pub last_success_unix: Option<u64>,
+    pub publish_lag_seconds: f64,
+    pub rules: &'static str,
+    pub generation: Option<String>,
+    pub rollback_available: bool,
+    pub index_bytes: IndexUsage,
+    /// Excluded file counts by reason in the current reader view.
+    pub excluded: BTreeMap<String, u64>,
+}
+
 impl Search {
     pub fn new(root: PathBuf) -> Search {
+        let cache_dir = root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        ops::recover(&cache_dir);
         let (idle, _) = watch::channel(true);
         Search {
             inner: Arc::new(SearchInner {
                 root,
+                cache_dir,
                 engine: index::Shared::default(),
                 snapshot: ArcSwapOption::empty(),
                 queue: Mutex::new(Queue::default()),
                 idle,
                 was_enabled: AtomicBool::new(false),
+                runtime: Mutex::default(),
+                created_at: SystemTime::now(),
             }),
         }
     }
 
     pub fn root(&self) -> &Path {
         &self.inner.root
+    }
+
+    fn cache_dir(&self) -> &Path {
+        &self.inner.cache_dir
     }
 
     fn snapshot(&self) -> Option<Arc<Snapshot>> {
@@ -99,9 +151,15 @@ impl Search {
         let _ = rx.wait_for(|idle| *idle).await;
     }
 
+    pub fn queue_depth(&self) -> usize {
+        let q = self.inner.queue.lock().unwrap();
+        q.pending.len() + usize::from(q.full)
+    }
+
     fn enqueue_full(&self) -> bool {
         let mut q = self.inner.queue.lock().unwrap();
         q.full = true;
+        q.pending.clear();
         if q.running {
             return false;
         }
@@ -110,15 +168,178 @@ impl Search {
         true
     }
 
-    fn enqueue_repo(&self, url: String) -> bool {
+    /// Adds one repo job, deduplicating repeated URLs and coalescing beyond `limit` into one
+    /// full reconciliation so the queue depth stays bounded.
+    fn enqueue_repo(&self, url: String, limit: usize) -> bool {
         let mut q = self.inner.queue.lock().unwrap();
-        q.pending.insert(url);
+        if !q.full {
+            q.pending.insert(url);
+            if q.pending.len() > limit.max(1) {
+                q.full = true;
+                q.pending.clear();
+            }
+        }
         if q.running {
             return false;
         }
         q.running = true;
         self.inner.idle.send_replace(false);
         true
+    }
+
+    fn set_building(&self, reason: Option<&'static str>) {
+        self.inner.runtime.lock().unwrap().building = reason;
+    }
+
+    fn set_paused(&self, reason: Option<&'static str>) {
+        let mut rt = self.inner.runtime.lock().unwrap();
+        if rt.paused_reason != reason {
+            match reason {
+                Some(r) => tracing::warn!(reason = r, "search index writes paused"),
+                None => tracing::info!("search index writes resumed"),
+            }
+        }
+        rt.paused_reason = reason;
+    }
+
+    fn note_published(&self, changed: bool) {
+        let mut rt = self.inner.runtime.lock().unwrap();
+        if changed {
+            rt.last_success = Some(SystemTime::now());
+        }
+        rt.last_error = None;
+        drop(rt);
+        METRICS
+            .search_publishes
+            .get_or_create(&vec![("result", "ok".to_owned())])
+            .inc();
+    }
+
+    fn note_error(&self, code: &'static str) {
+        self.inner.runtime.lock().unwrap().last_error = Some(code);
+        METRICS
+            .search_publishes
+            .get_or_create(&vec![("result", "error".to_owned())])
+            .inc();
+    }
+
+    /// Synchronous admin status computation; callers on the async path wrap it in
+    /// `spawn_blocking` because it walks index directories and reads Git heads.
+    pub fn status(&self, cache: &Arc<RepoCache>) -> SearchStatus {
+        let cfg = cache.config();
+        let enabled = cfg.search.is_enabled();
+        let snap = self.snapshot();
+        let (queue_depth, running) = {
+            let q = self.inner.queue.lock().unwrap();
+            (q.pending.len() + usize::from(q.full), q.running)
+        };
+        let rt = self.inner.runtime.lock().unwrap();
+        let building_reason = rt.building;
+        let paused_reason = rt
+            .paused_reason
+            .or_else(|| (enabled && cache.disk_low()).then_some("low_disk"));
+        let last_error = rt.last_error;
+        let runtime_success = rt.last_success;
+        drop(rt);
+
+        let index_bytes = ops::index_usage(self.cache_dir());
+        let generation = ops::current_generation(self.cache_dir());
+        let rollback_available = ops::rollback_available(self.cache_dir());
+
+        let mut indexed_repos = 0usize;
+        let mut lagging_repos = 0usize;
+        let mut excluded = BTreeMap::new();
+        if enabled {
+            let targets = enabled_repos(&cfg);
+            if let Some(snap) = &snap {
+                match snap.summary() {
+                    Ok(summary) => {
+                        excluded = summary.skipped;
+                        let states = summary.repo_states;
+                        indexed_repos = states.len();
+                        for url in &targets {
+                            let cred = authorize(&cfg, None, url).ok().flatten();
+                            let path = cache.path(url);
+                            let ready =
+                                path.exists() && cache.readiness(url, cred) == Readiness::Ready;
+                            if !ready {
+                                lagging_repos += 1;
+                                continue;
+                            }
+                            let current = match states.get(url) {
+                                Some(st)
+                                    if st.rules == text::RULES
+                                        && index::commit_readable(&path, &st.commit) =>
+                                {
+                                    index::local_head(&path)
+                                        .ok()
+                                        .is_some_and(|h| same_commit(h, &st.commit))
+                                }
+                                _ => false,
+                            };
+                            if !current {
+                                lagging_repos += 1;
+                            }
+                        }
+                        for url in states.keys() {
+                            if !targets.contains(url) {
+                                lagging_repos += 1;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        lagging_repos = targets.len().max(1);
+                    }
+                }
+            }
+        }
+
+        let state = if !enabled {
+            "disabled"
+        } else if paused_reason.is_some() {
+            "paused"
+        } else if building_reason.is_some() || snap.is_none() {
+            "building"
+        } else if lagging_repos > 0 || last_error.is_some() {
+            "lagging"
+        } else {
+            "ready"
+        };
+        let last_success = runtime_success.or_else(|| {
+            std::fs::metadata(self.inner.root.join("meta.json"))
+                .and_then(|m| m.modified())
+                .ok()
+        });
+        let last_success_unix = last_success
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        let publish_lag_seconds = if matches!(state, "ready" | "disabled") {
+            0.0
+        } else {
+            let since = last_success.unwrap_or(self.inner.created_at);
+            SystemTime::now()
+                .duration_since(since)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0)
+        };
+        SearchStatus {
+            state,
+            reason: paused_reason,
+            enabled,
+            building: building_reason.is_some(),
+            rebuild_reason: building_reason,
+            queue_depth,
+            running,
+            indexed_repos,
+            lagging_repos,
+            last_success_unix,
+            publish_lag_seconds,
+            rules: text::RULES,
+            generation,
+            rollback_available,
+            index_bytes,
+            excluded,
+        }
     }
 }
 
@@ -152,7 +373,8 @@ pub(crate) fn schedule_full(cache: &Arc<RepoCache>) {
 pub(crate) fn schedule_repo(cache: &Arc<RepoCache>, url: &str) {
     note_enabled(cache);
     let url = url.to_owned();
-    spawn_worker_if_needed(cache, |search| search.enqueue_repo(url));
+    let limit = cache.config().search.queue_limit;
+    spawn_worker_if_needed(cache, |search| search.enqueue_repo(url.clone(), limit));
 }
 
 async fn worker(cache: Arc<RepoCache>, search: Search) {
@@ -205,24 +427,33 @@ pub async fn reconcile(cache: &Arc<RepoCache>) {
     cache.search_index().wait_idle().await;
 }
 
-async fn reconcile_all(cache: &Arc<RepoCache>) {
-    let cfg = cache.config();
-    let search = cache.search_index().clone();
-    if !cfg.search.is_enabled() {
-        cleanup_disabled(cache).await;
-        return;
+fn writer_limits(cfg: &Config) -> WriterLimits {
+    WriterLimits {
+        threads: cfg.search.index_threads,
+        memory: cfg.search.writer_memory,
     }
-    search.inner.was_enabled.store(true, Ordering::Relaxed);
-    let enabled = enabled_repos(&cfg);
-    let mut keep = BTreeSet::new();
+}
+
+fn same_commit(head: gix::ObjectId, commit: &str) -> bool {
+    gix::ObjectId::from_hex(commit.as_bytes()).is_ok_and(|id| head == id)
+}
+
+fn enabled_keep(cache: &Arc<RepoCache>, cfg: &Config) -> BTreeSet<String> {
+    enabled_repos(cfg)
+        .into_iter()
+        .filter(|url| cache.path(url).exists())
+        .collect()
+}
+
+/// Ready enabled repos with their repo read locks held, in canonical URL order.
+async fn collect_ready_items(cache: &Arc<RepoCache>, cfg: &Config) -> Vec<RepoItem> {
     let mut items = Vec::new();
-    for url in enabled {
+    for url in enabled_repos(cfg) {
         let path = cache.path(&url);
         if !path.exists() {
             continue;
         }
-        keep.insert(url.clone());
-        let Ok(cred) = authorize(&cfg, None, &url) else {
+        let Ok(cred) = authorize(cfg, None, &url) else {
             continue;
         };
         if cache.readiness(&url, cred) != Readiness::Ready {
@@ -237,29 +468,215 @@ async fn reconcile_all(cache: &Arc<RepoCache>) {
             });
         }
     }
-    let indexed = list_indexed(&search).await;
-    for url in indexed {
-        if !keep.contains(&url) {
-            delete_index_repo(&search, &url).await;
-        }
-    }
-    for item in items {
-        update_item(&search, item).await;
+    items
+}
+
+/// Checks whether index writes may proceed right now, recording and logging the low-disk reason.
+fn check_paused(cache: &Arc<RepoCache>, search: &Search) -> bool {
+    if cache.disk_low() {
+        search.set_paused(Some("low_disk"));
+        true
+    } else {
+        search.set_paused(None);
+        false
     }
 }
 
-async fn reconcile_repo(cache: &Arc<RepoCache>, url: &str) {
+enum Compat {
+    Compatible,
+    Missing,
+    NeedsRebuild(&'static str),
+    Error(String),
+}
+
+/// Inspects the active index without discarding it: incompatible schema or rule markers for a
+/// currently enabled repo require a side-by-side rebuild.
+async fn check_compat(cache: &Arc<RepoCache>, search: &Search) -> Compat {
     let cfg = cache.config();
+    let limits = writer_limits(&cfg);
+    let keep = enabled_keep(cache, &cfg);
+    let search = search.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Compat, String> {
+        let mut guard = search
+            .inner
+            .engine
+            .lock()
+            .map_err(|_| "search engine lock poisoned".to_owned())?;
+        if guard.as_ref().is_some_and(|engine| engine.is_unsettled()) {
+            *guard = None;
+        }
+        if let Some(engine) = guard.as_ref() {
+            let states = engine.repo_states()?;
+            if states
+                .iter()
+                .any(|(url, st)| keep.contains(url) && st.rules != text::RULES)
+            {
+                return Ok(Compat::NeedsRebuild("rules"));
+            }
+            return Ok(Compat::Compatible);
+        }
+        match Engine::open_existing(search.root(), limits)? {
+            OpenExisting::Missing => Ok(Compat::Missing),
+            OpenExisting::Incompatible => Ok(Compat::NeedsRebuild("schema")),
+            OpenExisting::Ready(engine) => {
+                let states = engine.repo_states()?;
+                if states
+                    .iter()
+                    .any(|(url, st)| keep.contains(url) && st.rules != text::RULES)
+                {
+                    return Ok(Compat::NeedsRebuild("rules"));
+                }
+                search.publish(engine.snapshot());
+                *guard = Some(*engine);
+                Ok(Compat::Compatible)
+            }
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(compat)) => compat,
+        Ok(Err(e)) => Compat::Error(e),
+        Err(e) => Compat::Error(e.to_string()),
+    }
+}
+
+async fn reconcile_all(cache: &Arc<RepoCache>) {
     let search = cache.search_index().clone();
+    let cfg = cache.config();
     if !cfg.search.is_enabled() {
         cleanup_disabled(cache).await;
         return;
     }
     search.inner.was_enabled.store(true, Ordering::Relaxed);
+    if check_paused(cache, &search) {
+        return;
+    }
+    match check_compat(cache, &search).await {
+        Compat::NeedsRebuild(reason) => {
+            if collect_ready_items(cache, &cfg).await.is_empty() {
+                search.note_error("no_ready_repos");
+                return;
+            }
+            rebuild_index(cache, &search, reason).await;
+            return;
+        }
+        Compat::Missing => {
+            if collect_ready_items(cache, &cfg).await.is_empty() {
+                return;
+            }
+            rebuild_index(cache, &search, "initial").await;
+            return;
+        }
+        Compat::Error(e) => {
+            tracing::warn!(error = %e, "search index open failed");
+            search.note_error("index_open_failed");
+            return;
+        }
+        Compat::Compatible => {}
+    }
+
+    let cfg = cache.config();
+    let limits = writer_limits(&cfg);
+    let keep = enabled_keep(cache, &cfg);
+    let items = collect_ready_items(cache, &cfg).await;
+    let mut changed = false;
+    let mut failed = false;
+    let mut paused = false;
+    for url in list_indexed(&search, limits).await {
+        if keep.contains(&url) {
+            continue;
+        }
+        if cache.disk_low() {
+            search.set_paused(Some("low_disk"));
+            paused = true;
+            break;
+        }
+        match delete_index_repo(&search, limits, &url).await {
+            Ok(c) => changed |= c,
+            Err(e) => {
+                failed = true;
+                tracing::warn!(url, error = %e, "search index removal failed");
+            }
+        }
+    }
+    if !paused {
+        for item in items {
+            if cache.disk_low() {
+                search.set_paused(Some("low_disk"));
+                paused = true;
+                break;
+            }
+            let url = item.url.clone();
+            match update_item(cache, &search, limits, item).await {
+                Ok(c) => changed |= c,
+                Err(e) => {
+                    failed = true;
+                    tracing::warn!(url, error = %e, "search index update failed");
+                }
+            }
+        }
+    }
+    if paused {
+        search.note_error("paused_low_disk");
+    } else if failed {
+        search.note_error("update_failed");
+    } else {
+        search.note_published(changed);
+    }
+}
+
+async fn reconcile_repo(cache: &Arc<RepoCache>, url: &str) {
+    let search = cache.search_index().clone();
+    let cfg = cache.config();
+    if !cfg.search.is_enabled() {
+        cleanup_disabled(cache).await;
+        return;
+    }
+    search.inner.was_enabled.store(true, Ordering::Relaxed);
+    if check_paused(cache, &search) {
+        return;
+    }
+    match check_compat(cache, &search).await {
+        Compat::NeedsRebuild(reason) => {
+            if collect_ready_items(cache, &cfg).await.is_empty() {
+                search.note_error("no_ready_repos");
+                return;
+            }
+            rebuild_index(cache, &search, reason).await;
+            return;
+        }
+        Compat::Missing => {
+            if collect_ready_items(cache, &cfg).await.is_empty() {
+                return;
+            }
+            rebuild_index(cache, &search, "initial").await;
+            return;
+        }
+        Compat::Error(e) => {
+            tracing::warn!(error = %e, "search index open failed");
+            search.note_error("index_open_failed");
+            return;
+        }
+        Compat::Compatible => {}
+    }
+
+    let cfg = cache.config();
+    let limits = writer_limits(&cfg);
     let enabled = enabled_repos(&cfg);
     let path = cache.path(url);
     if !enabled.contains(url) || !path.exists() {
-        delete_index_repo(&search, url).await;
+        if cache.disk_low() {
+            search.set_paused(Some("low_disk"));
+            search.note_error("paused_low_disk");
+            return;
+        }
+        match delete_index_repo(&search, limits, url).await {
+            Ok(changed) => search.note_published(changed),
+            Err(e) => {
+                tracing::warn!(url, error = %e, "search index removal failed");
+                search.note_error("update_failed");
+            }
+        }
         return;
     }
     let Ok(cred) = authorize(&cfg, None, url) else {
@@ -271,35 +688,67 @@ async fn reconcile_repo(cache: &Arc<RepoCache>, url: &str) {
     let guard = cache.lock(url).read_owned().await;
     if !path.exists() {
         drop(guard);
-        delete_index_repo(&search, url).await;
+        if cache.disk_low() {
+            search.set_paused(Some("low_disk"));
+            search.note_error("paused_low_disk");
+            return;
+        }
+        match delete_index_repo(&search, limits, url).await {
+            Ok(changed) => search.note_published(changed),
+            Err(e) => {
+                tracing::warn!(url, error = %e, "search index removal failed");
+                search.note_error("update_failed");
+            }
+        }
         return;
     }
-    update_item(
+    if cache.disk_low() {
+        search.set_paused(Some("low_disk"));
+        search.note_error("paused_low_disk");
+        return;
+    }
+    match update_item(
+        cache,
         &search,
+        limits,
         RepoItem {
             url: url.to_owned(),
             path,
             _guard: guard,
         },
     )
-    .await;
+    .await
+    {
+        Ok(changed) => search.note_published(changed),
+        Err(e) => {
+            tracing::warn!(url, error = %e, "search index update failed");
+            search.note_error("update_failed");
+        }
+    }
 }
 
 async fn cleanup_disabled(cache: &Arc<RepoCache>) {
     let search = cache.search_index().clone();
-    if !search.inner.was_enabled.swap(false, Ordering::Relaxed) {
+    if !search.inner.was_enabled.load(Ordering::Relaxed) {
         return;
     }
-    let indexed = list_indexed(&search).await;
-    for url in indexed {
-        delete_index_repo(&search, &url).await;
+    if cache.disk_low() {
+        search.set_paused(Some("low_disk"));
+        return;
     }
+    search.inner.was_enabled.store(false, Ordering::Relaxed);
+    let limits = writer_limits(&cache.config());
+    for url in list_indexed(&search, limits).await {
+        let _ = delete_index_repo(&search, limits, &url).await;
+    }
+    search.note_published(true);
 }
 
 /// Runs writer work on the single engine slot, first reopening an unsettled writer to check the
 /// persisted marker, and publishes the resulting snapshot on success.
 fn run_engine<T>(
     search: &Search,
+    limits: WriterLimits,
     f: impl FnOnce(&mut Engine, &Search) -> Result<T, String>,
 ) -> Result<T, String> {
     let mut guard = search
@@ -313,9 +762,16 @@ fn run_engine<T>(
         *guard = None;
     }
     if guard.is_none() {
-        let engine = Engine::open_or_create(search.root())?;
-        search.publish(engine.snapshot());
-        *guard = Some(engine);
+        match Engine::open_existing(search.root(), limits)? {
+            OpenExisting::Ready(engine) => {
+                search.publish(engine.snapshot());
+                *guard = Some(*engine);
+            }
+            OpenExisting::Missing => return Err("search index is missing".to_owned()),
+            OpenExisting::Incompatible => {
+                return Err("search index schema is incompatible".to_owned())
+            }
+        }
     }
     let engine = guard.as_mut().unwrap();
     let out = f(engine, search);
@@ -325,13 +781,13 @@ fn run_engine<T>(
     out
 }
 
-async fn list_indexed(search: &Search) -> Vec<String> {
+async fn list_indexed(search: &Search, limits: WriterLimits) -> Vec<String> {
     if !search.root().join("meta.json").exists() {
         return Vec::new();
     }
     let search = search.clone();
     let res = tokio::task::spawn_blocking(move || {
-        run_engine(&search, |engine, _| engine.indexed_repos())
+        run_engine(&search, limits, |engine, _| engine.indexed_repos())
     })
     .await;
     match res {
@@ -347,40 +803,298 @@ async fn list_indexed(search: &Search) -> Vec<String> {
     }
 }
 
-async fn delete_index_repo(search: &Search, url: &str) {
+async fn delete_index_repo(
+    search: &Search,
+    limits: WriterLimits,
+    url: &str,
+) -> Result<bool, String> {
     if !search.root().join("meta.json").exists() {
-        return;
+        return Ok(false);
     }
     let search = search.clone();
     let target = url.to_owned();
     let res = tokio::task::spawn_blocking(move || {
-        run_engine(&search, |engine, _| engine.delete_repo(&target))
+        run_engine(&search, limits, |engine, _| engine.delete_repo(&target))
     })
     .await;
-    match res {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => tracing::warn!(url, error = %e, "search index removal failed"),
-        Err(e) => tracing::warn!(url, error = %e, "search index removal task failed"),
-    }
+    res.map_err(|e| e.to_string())?
 }
 
-async fn update_item(search: &Search, item: RepoItem) {
+async fn update_item(
+    cache: &Arc<RepoCache>,
+    search: &Search,
+    limits: WriterLimits,
+    item: RepoItem,
+) -> Result<bool, String> {
     let url = item.url.clone();
     let search = search.clone();
+    let cache = cache.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = item._guard;
-        run_engine(&search, |engine, _| {
+        run_engine(&search, limits, |engine, _| {
+            if cache.disk_low() {
+                return Err("paused: free disk below disk_min_free".to_owned());
+            }
             let head =
                 index::local_head(&item.path).map_err(|e| format!("resolve local HEAD: {e}"))?;
-            let _ = engine.update_repo(&item.url, &item.path, head)?;
-            Ok(())
+            engine.update_repo(&item.url, &item.path, head)
         })
     })
     .await;
     match res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::warn!(url = %url, error = %e, "search index update failed"),
-        Err(e) => tracing::warn!(url = %url, error = %e, "search index update task failed"),
+        Ok(Ok(changed)) => Ok(changed),
+        Ok(Err(e)) => {
+            tracing::warn!(url = %url, error = %e, "search index update failed");
+            Err(e)
+        }
+        Err(e) => {
+            tracing::warn!(url = %url, error = %e, "search index update task failed");
+            Err(e.to_string())
+        }
+    }
+}
+
+enum Pass {
+    Changed,
+    Validated,
+}
+
+enum RebuildError {
+    Paused,
+    Other(String),
+}
+
+impl From<String> for RebuildError {
+    fn from(e: String) -> Self {
+        RebuildError::Other(e)
+    }
+}
+
+impl From<std::io::Error> for RebuildError {
+    fn from(e: std::io::Error) -> Self {
+        RebuildError::Other(e.to_string())
+    }
+}
+
+async fn rebuild_index(cache: &Arc<RepoCache>, search: &Search, reason: &'static str) -> bool {
+    search.set_building(Some(reason));
+    let result = rebuild_inner(cache, search).await;
+    search.set_building(None);
+    let outcome = match &result {
+        Ok(()) => {
+            search.set_paused(None);
+            search.note_published(true);
+            tracing::info!(reason, "search index rebuild published");
+            "ok"
+        }
+        Err(RebuildError::Paused) => {
+            search.set_paused(Some("low_disk"));
+            search.note_error("paused_low_disk");
+            tracing::warn!(
+                reason,
+                "search index rebuild paused: free disk below disk_min_free"
+            );
+            "error"
+        }
+        Err(RebuildError::Other(e)) => {
+            search.note_error("rebuild_failed");
+            tracing::warn!(reason, error = %e, "search index rebuild failed; keeping active directory");
+            "error"
+        }
+    };
+    METRICS
+        .search_rebuilds
+        .get_or_create(&vec![("result", outcome.to_owned())])
+        .inc();
+    result.is_ok()
+}
+
+async fn rebuild_inner(cache: &Arc<RepoCache>, search: &Search) -> Result<(), RebuildError> {
+    let cache_dir = search.cache_dir().to_path_buf();
+    let build_dir = ops::create_build_dir(&cache_dir)?;
+    let limits = writer_limits(&cache.config());
+    // Keep serving the old reader view while the replacement is built. Drop the old writer first
+    // so only one writer memory budget is live at a time.
+    {
+        let mut guard = search
+            .inner
+            .engine
+            .lock()
+            .map_err(|_| RebuildError::Other("search engine lock poisoned".to_owned()))?;
+        drop(guard.take());
+        if search.snapshot().is_none() {
+            match index::snapshot_existing(search.root()) {
+                Ok(Some(snap)) => search.publish(snap),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot open old search snapshot during rebuild")
+                }
+            }
+        }
+    }
+    let create_dir = build_dir.clone();
+    let engine =
+        match tokio::task::spawn_blocking(move || Engine::create_at(&create_dir, limits)).await {
+            Ok(Ok(engine)) => engine,
+            Ok(Err(e)) => {
+                ops::discard_build(&build_dir);
+                return Err(RebuildError::Other(e));
+            }
+            Err(e) => {
+                ops::discard_build(&build_dir);
+                return Err(RebuildError::Other(e.to_string()));
+            }
+        };
+    let slot = Arc::new(Mutex::new(Some(engine)));
+    let mut validated = false;
+    for _ in 0..8 {
+        if cache.disk_low() {
+            ops::discard_build(&build_dir);
+            return Err(RebuildError::Paused);
+        }
+        let cfg = cache.config();
+        if !cfg.search.is_enabled() {
+            ops::discard_build(&build_dir);
+            return Err(RebuildError::Other(
+                "search disabled during rebuild".to_owned(),
+            ));
+        }
+        let items = collect_ready_items(cache, &cfg).await;
+        if items.is_empty() {
+            ops::discard_build(&build_dir);
+            return Err(RebuildError::Other(
+                "no ready repositories to build".to_owned(),
+            ));
+        }
+        let cache2 = cache.clone();
+        let slot2 = slot.clone();
+        let pass = tokio::task::spawn_blocking(move || -> Result<Pass, RebuildError> {
+            let mut guard = slot2
+                .lock()
+                .map_err(|_| RebuildError::Other("build engine lock poisoned".to_owned()))?;
+            let engine = guard
+                .as_mut()
+                .ok_or_else(|| RebuildError::Other("build engine missing".to_owned()))?;
+            let target: BTreeSet<String> = items.iter().map(|i| i.url.clone()).collect();
+            let mut changed = false;
+            for item in &items {
+                if cache2.disk_low() {
+                    return Err(RebuildError::Paused);
+                }
+                let head = index::local_head(&item.path)?;
+                changed |= engine.update_repo(&item.url, &item.path, head)?;
+            }
+            for url in engine.indexed_repos()? {
+                if target.contains(&url) {
+                    continue;
+                }
+                if cache2.disk_low() {
+                    return Err(RebuildError::Paused);
+                }
+                changed |= engine.delete_repo(&url)?;
+            }
+            if changed {
+                return Ok(Pass::Changed);
+            }
+            // Validate the marker set, current manifest and local heads while read locks are held.
+            let states = engine.repo_states()?;
+            if states.keys().cloned().collect::<BTreeSet<_>>() != target {
+                return Ok(Pass::Changed);
+            }
+            for item in &items {
+                let head = index::local_head(&item.path)?;
+                let Some(st) = states.get(&item.url) else {
+                    return Ok(Pass::Changed);
+                };
+                if st.rules != text::RULES
+                    || !same_commit(head, &st.commit)
+                    || !index::commit_readable(&item.path, &st.commit)
+                {
+                    return Ok(Pass::Changed);
+                }
+            }
+            // Sample read-back: stored snippets must match the Git blobs at the marker commits.
+            for chunk in engine.snapshot().sample_chunks(16)? {
+                let Some(item) = items.iter().find(|i| i.url == chunk.repo) else {
+                    return Err(RebuildError::Other(
+                        "sample read-back from unknown repository".to_owned(),
+                    ));
+                };
+                let Some(st) = states.get(&chunk.repo) else {
+                    return Err(RebuildError::Other(
+                        "sample read-back without repo marker".to_owned(),
+                    ));
+                };
+                index::verify_sample(&item.path, &st.commit, &chunk)?;
+            }
+            Ok(Pass::Validated)
+        })
+        .await;
+        match pass {
+            Ok(Ok(Pass::Validated)) => {
+                validated = true;
+                break;
+            }
+            Ok(Ok(Pass::Changed)) => continue,
+            Ok(Err(e)) => {
+                ops::discard_build(&build_dir);
+                return Err(e);
+            }
+            Err(e) => {
+                ops::discard_build(&build_dir);
+                return Err(RebuildError::Other(e.to_string()));
+            }
+        }
+    }
+    if !validated {
+        ops::discard_build(&build_dir);
+        return Err(RebuildError::Other(
+            "rebuild did not converge while repositories kept changing".to_owned(),
+        ));
+    }
+    if cache.disk_low() {
+        ops::discard_build(&build_dir);
+        return Err(RebuildError::Paused);
+    }
+    drop(slot.lock().unwrap().take());
+    let switched = match ops::activate(&cache_dir, &build_dir, text::RULES) {
+        Ok(s) => s,
+        Err(e) => {
+            ops::discard_build(&build_dir);
+            return Err(RebuildError::Other(e));
+        }
+    };
+    let root = search.root().to_path_buf();
+    let limits = writer_limits(&cache.config());
+    let opened = tokio::task::spawn_blocking(move || Engine::open_existing(&root, limits)).await;
+    match opened {
+        Ok(Ok(OpenExisting::Ready(engine))) => {
+            search.publish(engine.snapshot());
+            *search
+                .inner
+                .engine
+                .lock()
+                .map_err(|_| RebuildError::Other("search engine lock poisoned".to_owned()))? =
+                Some(*engine);
+            tracing::info!(
+                generation = %switched.generation,
+                previous = ?switched.previous,
+                "search index generation switched"
+            );
+            Ok(())
+        }
+        Ok(Ok(other)) => {
+            let why = match other {
+                OpenExisting::Missing => "missing",
+                OpenExisting::Incompatible => "incompatible",
+                OpenExisting::Ready(_) => unreachable!(),
+            };
+            Err(RebuildError::Other(format!(
+                "switched search index is {why}"
+            )))
+        }
+        Ok(Err(e)) => Err(RebuildError::Other(e)),
+        Err(e) => Err(RebuildError::Other(e.to_string())),
     }
 }
 
@@ -392,6 +1106,7 @@ pub async fn run(
     req: SearchRequest,
 ) -> Result<SearchResponse, gitfar_proto::ErrorBody> {
     let start = Instant::now();
+    let requested_mode = req.mode().name();
     let res = run_inner(config, cache, token, req).await;
     let elapsed = start.elapsed();
     let code = match &res {
@@ -410,7 +1125,18 @@ pub async fn run(
         .duration
         .get_or_create(&labels)
         .observe(elapsed.as_secs_f64());
-    if let Ok(r) = &res {
+    let mode = match &res {
+        Ok(o) => o.response.diagnostics.route.name(),
+        Err(_) => requested_mode,
+    };
+    let mode_labels = vec![("mode", mode.to_owned()), ("code", code.clone())];
+    METRICS.search_requests.get_or_create(&mode_labels).inc();
+    METRICS
+        .search_duration
+        .get_or_create(&mode_labels)
+        .observe(elapsed.as_secs_f64());
+    if let Ok(o) = &res {
+        let r = &o.response;
         if r.diagnostics
             .warnings
             .contains(&SearchWarning::ContextBudgetTruncated)
@@ -420,13 +1146,27 @@ pub async fn run(
                 .get_or_create(&vec![("reason", "context_budget_truncated".into())])
                 .inc();
         }
+        if r.diagnostics
+            .warnings
+            .contains(&SearchWarning::LiteralVerificationPoolTruncated)
+        {
+            METRICS.search_literal_truncated.inc();
+        }
+        if o.literal_verified > 0 {
+            METRICS
+                .search_literal_verified
+                .inc_by(o.literal_verified as u64);
+        }
     }
     let (route, coverage, hits) = match &res {
-        Ok(r) => (
-            Some(r.diagnostics.route.name()),
-            Some(coverage_name(r.diagnostics.coverage)),
-            Some(r.hits.len()),
-        ),
+        Ok(o) => {
+            let r = &o.response;
+            (
+                Some(r.diagnostics.route.name()),
+                Some(coverage_name(r.diagnostics.coverage)),
+                Some(r.hits.len()),
+            )
+        }
         Err(_) => (None, None, None),
     };
     // Never log the query, snippets, credentials, or target repo URLs (denied ones included).
@@ -440,7 +1180,12 @@ pub async fn run(
         hits,
         "request"
     );
-    res
+    res.map(|o| o.response)
+}
+
+struct RunOutcome {
+    response: SearchResponse,
+    literal_verified: usize,
 }
 
 fn coverage_name(c: SearchCoverage) -> &'static str {
@@ -646,7 +1391,7 @@ async fn run_inner(
     cache: &Arc<RepoCache>,
     token: &TokenCtx,
     req: SearchRequest,
-) -> Result<SearchResponse, gitfar_proto::ErrorBody> {
+) -> Result<RunOutcome, gitfar_proto::ErrorBody> {
     let cfg = config.current();
     if !cfg.search.is_enabled() {
         return Err(gitfar_proto::ErrorBody::new(
@@ -667,7 +1412,10 @@ async fn run_inner(
             .collect(),
     };
     if targets.is_empty() {
-        return Ok(empty_response(route, SearchCoverage::Ready));
+        return Ok(RunOutcome {
+            response: empty_response(route, SearchCoverage::Ready),
+            literal_verified: 0,
+        });
     }
 
     let explicit = req.repos.is_some();
@@ -696,20 +1444,26 @@ async fn run_inner(
         }
     }
     if items.is_empty() {
-        return Ok(empty_response(route, SearchCoverage::NotReady));
+        return Ok(RunOutcome {
+            response: empty_response(route, SearchCoverage::NotReady),
+            literal_verified: 0,
+        });
     }
 
     let search = cache.search_index().clone();
-    let out = tokio::task::spawn_blocking(move || {
+    let (response, literal_verified) = tokio::task::spawn_blocking(move || {
         let Some(snap) = search.snapshot() else {
-            return Ok(empty_response(route, SearchCoverage::NotReady));
+            return Ok((empty_response(route, SearchCoverage::NotReady), 0));
         };
         search_snapshot(&snap, &targets, &items, &prepared)
     })
     .await
     .map_err(internal)?
     .map_err(internal)?;
-    Ok(out)
+    Ok(RunOutcome {
+        response,
+        literal_verified,
+    })
 }
 
 fn search_snapshot(
@@ -717,7 +1471,7 @@ fn search_snapshot(
     targets: &[String],
     items: &[RepoItem],
     prepared: &Prepared,
-) -> Result<SearchResponse, String> {
+) -> Result<(SearchResponse, usize), String> {
     let mut usable: BTreeMap<String, String> = BTreeMap::new();
     let mut lagging = false;
     let mut definition_incomplete = false;
@@ -755,6 +1509,7 @@ fn search_snapshot(
     let mut docs = Vec::new();
     let mut glossary_only = false;
     let mut literal_truncated = false;
+    let mut literal_verified = 0;
     let mut route = prepared.initial_route();
     if !usable.is_empty() {
         let input = |matcher: QueryMatcher| QueryInput {
@@ -815,6 +1570,7 @@ fn search_snapshot(
                 route = SearchMode::Literal;
                 docs = r.docs;
                 literal_truncated = r.literal_truncated;
+                literal_verified = r.literal_verified;
             }
         }
     }
@@ -867,14 +1623,17 @@ fn search_snapshot(
             snippet: doc.snippet,
         });
     }
-    Ok(SearchResponse {
-        hits,
-        diagnostics: SearchDiagnostics {
-            route,
-            warnings,
-            coverage,
+    Ok((
+        SearchResponse {
+            hits,
+            diagnostics: SearchDiagnostics {
+                route,
+                warnings,
+                coverage,
+            },
         },
-    })
+        literal_verified,
+    ))
 }
 
 fn empty_response(route: SearchMode, coverage: SearchCoverage) -> SearchResponse {

@@ -48,3 +48,34 @@ groups:
           severity: warning
         annotations:
           summary: "Free disk is within 20% of disk_min_free; cache_full is imminent"
+
+      - alert: GitfarSearchIndexPaused
+        expr: gitfar_search_paused{reason="low_disk"} == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Search index writes and rebuilds are paused: free disk below disk_min_free"
+
+      - alert: GitfarSearchPublishLagging
+        expr: gitfar_search_state{state="lagging"} == 1 and gitfar_search_publish_lag_seconds > 600
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Search index has been lagging behind published commits for {{ $value }}s"
+
+      - alert: GitfarSearchRebuildFailing
+        expr: increase(gitfar_search_rebuilds_total{result="error"}[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Search index rebuild failed; the previous generation keeps serving"
+
+      - alert: GitfarSearchQueueBacklog
+        expr: gitfar_search_queue_depth > 64
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Search background queue depth is {{ $value }}"

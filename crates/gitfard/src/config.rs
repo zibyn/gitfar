@@ -34,7 +34,7 @@ pub struct Config {
 }
 
 /// Cross-repository search is enabled only when `[search].repos` is non-empty.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchConfig {
     /// Canonical URLs of repositories to index; only entries also in `warm_list` and authorised
@@ -45,6 +45,27 @@ pub struct SearchConfig {
     /// query time so editing aliases never requires reindexing documents.
     #[serde(default)]
     pub glossary: BTreeMap<String, Vec<String>>,
+    /// Tantivy writer threads (restart-only). Bounded away from the Tokio request path.
+    #[serde(default = "default_index_threads")]
+    pub index_threads: usize,
+    /// Tantivy writer memory budget in bytes (restart-only), split across `index_threads`.
+    #[serde(default = "default_writer_memory", deserialize_with = "bytes")]
+    pub writer_memory: u64,
+    /// Pending per-repo index jobs before they coalesce into one full reconcile.
+    #[serde(default = "default_queue_limit")]
+    pub queue_limit: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        SearchConfig {
+            repos: Vec::new(),
+            glossary: BTreeMap::new(),
+            index_threads: default_index_threads(),
+            writer_memory: default_writer_memory(),
+            queue_limit: default_queue_limit(),
+        }
+    }
 }
 
 impl SearchConfig {
@@ -245,6 +266,17 @@ impl Config {
                 )));
             }
         }
+        if c.search.index_threads == 0 {
+            return Err(err("search.index_threads must be at least 1"));
+        }
+        if c.search.writer_memory / (c.search.index_threads as u64) < 15_000_000 {
+            return Err(err(
+                "search.writer_memory must be at least 15MB per index thread",
+            ));
+        }
+        if c.search.queue_limit == 0 {
+            return Err(err("search.queue_limit must be at least 1"));
+        }
         for t in &mut c.client_tokens {
             if let Some(scope) = &mut t.scope {
                 canonicalize_all(scope, &format!("client_tokens {:?} scope", t.id))?;
@@ -350,6 +382,8 @@ fn keep_restart_only(old: &Config, new: &mut Config) {
     keep!(server.scan_threads);
     keep!(server.log_format);
     keep!(cache.blob_lru);
+    keep!(search.index_threads);
+    keep!(search.writer_memory);
 }
 
 // ---- value parsers ----
@@ -440,6 +474,18 @@ fn default_blob_lru_max_object() -> u64 {
 
 fn default_clone_concurrency() -> usize {
     2
+}
+
+fn default_index_threads() -> usize {
+    1
+}
+
+fn default_writer_memory() -> u64 {
+    50_000_000
+}
+
+fn default_queue_limit() -> usize {
+    256
 }
 
 fn default_host_concurrency() -> usize {

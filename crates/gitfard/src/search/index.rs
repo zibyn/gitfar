@@ -20,7 +20,6 @@ use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
 use super::text::{self, RULES};
 
-const WRITER_BYTES: usize = 50_000_000;
 const NAME_WEIGHT: f32 = 3.0;
 const DOC_WEIGHT: f32 = 1.2;
 const BODY_WEIGHT: f32 = 1.0;
@@ -182,6 +181,21 @@ fn repo_key(url: &str) -> String {
     format!("state:{}:{url}", url.len())
 }
 
+/// Bounded writer resources from `[search]`.
+#[derive(Debug, Clone, Copy)]
+pub struct WriterLimits {
+    pub threads: usize,
+    pub memory: u64,
+}
+
+/// Result of opening a persisted index without ever discarding an incompatible directory.
+pub enum OpenExisting {
+    Missing,
+    /// The persisted schema lacks current fields; rebuild side by side, keeping the old directory.
+    Incompatible,
+    Ready(Box<Engine>),
+}
+
 pub struct Engine {
     writer: IndexWriter,
     reader: IndexReader,
@@ -208,6 +222,23 @@ impl RepoState {
     pub fn syntax_fallback_files(&self) -> u64 {
         self.stats.syntax_fallback
     }
+}
+
+/// One persisted segment selected for pre-switch sample read-back against Git.
+pub struct SampleChunk {
+    pub repo: String,
+    pub path: String,
+    pub blob_oid: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub snippet: String,
+}
+
+/// Aggregated indexing skip reasons and state markers from one reader view.
+#[derive(Default)]
+pub struct IndexSummary {
+    pub repo_states: BTreeMap<String, RepoState>,
+    pub skipped: BTreeMap<String, u64>,
 }
 
 #[derive(Clone)]
@@ -276,6 +307,8 @@ pub struct SearchResult {
     pub glossary_only: bool,
     /// Literal candidates had at least one more document than could be verified.
     pub literal_truncated: bool,
+    /// Literal candidates actually inspected by verbatim verification.
+    pub literal_verified: usize,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -361,37 +394,39 @@ struct Planned {
 }
 
 impl Engine {
-    pub fn open_or_create(root: &Path) -> Result<Engine, String> {
-        let (index, f) = if root.join("meta.json").exists() {
-            let index = Index::open_in_dir(root).map_err(|e| e.to_string())?;
-            let schema = index.schema();
-            match Fields::new(&schema) {
-                Ok(f) => (index, f),
-                Err(_) => {
-                    // Field/rule changes make the persisted schema unusable; never mix old and
-                    // new documents, discard it and let reconciliation rebuild every repo.
-                    drop(index);
-                    recreate_dir(root)?;
-                    let schema = build_schema();
-                    let index =
-                        Index::create_in_dir(root, schema.clone()).map_err(|e| e.to_string())?;
-                    let f = Fields::new(&schema)?;
-                    (index, f)
-                }
-            }
-        } else {
-            std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
-            let schema = build_schema();
-            let index = Index::create_in_dir(root, schema.clone()).map_err(|e| e.to_string())?;
-            let f = Fields::new(&schema)?;
-            (index, f)
+    /// Opens an existing index without mutating it. A persisted schema that lacks current fields
+    /// is reported as [`OpenExisting::Incompatible`] so the caller can rebuild side by side.
+    pub fn open_existing(root: &Path, limits: WriterLimits) -> Result<OpenExisting, String> {
+        if !root.join("meta.json").exists() {
+            return Ok(OpenExisting::Missing);
+        }
+        let index = Index::open_in_dir(root).map_err(|e| e.to_string())?;
+        let schema = index.schema();
+        let Ok(f) = Fields::new(&schema) else {
+            return Ok(OpenExisting::Incompatible);
         };
-        let writer = index.writer(WRITER_BYTES).map_err(|e| e.to_string())?;
-        let reader = index
-            .reader_builder()
-            .reload_policy(ReloadPolicy::Manual)
-            .try_into()
-            .map_err(|e| format!("search reader: {e}"))?;
+        // A prior commit/reload may have failed after writing new segment files but before
+        // meta.json advanced. Those files are not referenced by the committed view; remove them
+        // so a retry does not collide with stale names (e.g. `<segment>.<opstamp>.del`).
+        clean_orphan_segment_files(root, &index);
+        let writer = new_writer(&index, limits)?;
+        let reader = reader_for(&index)?;
+        Ok(OpenExisting::Ready(Box::new(Engine {
+            writer,
+            reader,
+            f,
+            unsettled: false,
+        })))
+    }
+
+    /// Creates a fresh index in an empty/nonexistent directory.
+    pub fn create_at(root: &Path, limits: WriterLimits) -> Result<Engine, String> {
+        recreate_dir(root)?;
+        let schema = build_schema();
+        let index = Index::create_in_dir(root, schema.clone()).map_err(|e| e.to_string())?;
+        let f = Fields::new(&schema)?;
+        let writer = new_writer(&index, limits)?;
+        let reader = reader_for(&index)?;
         Ok(Engine {
             writer,
             reader,
@@ -418,23 +453,12 @@ impl Engine {
 
     /// Canonical URLs that currently have a repo state marker in the committed view.
     pub fn indexed_repos(&self) -> Result<Vec<String>, String> {
-        let snap = self.snapshot();
-        let q = TermQuery::new(
-            Term::from_field_text(self.f.kind, "state"),
-            IndexRecordOption::Basic,
-        );
-        let docs = snap
-            .searcher
-            .search(&q, &DocSetCollector)
-            .map_err(|e| e.to_string())?;
-        let mut out = BTreeSet::new();
-        for addr in docs {
-            let doc: TantivyDocument = snap.searcher.doc(addr).map_err(|e| e.to_string())?;
-            if let Some(repo) = text_of(&doc, self.f.repo) {
-                out.insert(repo);
-            }
-        }
-        Ok(out.into_iter().collect())
+        Ok(self.snapshot().repo_states()?.into_keys().collect())
+    }
+
+    /// Repo state markers in the committed view, keyed by canonical URL.
+    pub fn repo_states(&self) -> Result<BTreeMap<String, RepoState>, String> {
+        self.snapshot().repo_states()
     }
 
     /// Replaces every chunk and the state marker of `url` from one pinned commit (the missing
@@ -618,11 +642,116 @@ impl Engine {
     }
 }
 
+fn new_writer(index: &Index, limits: WriterLimits) -> Result<IndexWriter, String> {
+    index
+        .writer_with_num_threads(limits.threads.max(1), limits.memory as usize)
+        .map_err(|e| e.to_string())
+}
+
+fn reader_for(index: &Index) -> Result<IndexReader, String> {
+    index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()
+        .map_err(|e| format!("search reader: {e}"))
+}
+
+/// Opens a read-only snapshot of an existing index without touching its writer lock. Used to
+/// keep serving the old directory while a replacement is built.
+pub fn snapshot_existing(root: &Path) -> Result<Option<Snapshot>, String> {
+    if !root.join("meta.json").exists() {
+        return Ok(None);
+    }
+    let index = Index::open_in_dir(root).map_err(|e| e.to_string())?;
+    let schema = index.schema();
+    let Ok(f) = Fields::new(&schema) else {
+        return Ok(None);
+    };
+    let reader = reader_for(&index)?;
+    Ok(Some(Snapshot {
+        searcher: reader.searcher(),
+        f,
+    }))
+}
+
+fn clean_orphan_segment_files(root: &Path, index: &Index) {
+    let Ok(metas) = index.searchable_segment_metas() else {
+        return;
+    };
+    let living: BTreeSet<String> = metas.iter().map(|m| m.id().uuid_string()).collect();
+    let living_deletes: BTreeSet<String> = metas
+        .iter()
+        .map(|m| {
+            m.relative_path(tantivy::index::SegmentComponent::Delete)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let bytes = name.as_bytes();
+        if bytes.len() <= 32 || bytes[32] != b'.' {
+            continue;
+        }
+        let prefix = &name[..32];
+        if !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let orphan =
+            !living.contains(prefix) || (name.ends_with(".del") && !living_deletes.contains(&name));
+        if orphan {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn recreate_dir(root: &Path) -> Result<(), String> {
     if root.exists() {
         std::fs::remove_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
     }
     std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))
+}
+
+/// Verifies one persisted chunk against the Git blob at the marker commit: the blob OID must
+/// match and the stored snippet must equal those exact source lines.
+pub fn verify_sample(repo_path: &Path, commit: &str, chunk: &SampleChunk) -> Result<(), String> {
+    let repo = open_repo(repo_path)?;
+    let rev = format!("{commit}:{}", chunk.path);
+    let id = repo
+        .rev_parse_single(rev.as_str())
+        .map_err(|e| format!("sample {rev}: {e}"))?;
+    let actual = id.detach();
+    let expected = gix::ObjectId::from_hex(chunk.blob_oid.as_bytes())
+        .map_err(|e| format!("sample {} blob id: {e}", chunk.path))?;
+    if actual != expected {
+        return Err(format!(
+            "sample {} blob mismatch: index {} != git {actual}",
+            chunk.path, chunk.blob_oid
+        ));
+    }
+    let object = repo.find_object(actual).map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&object.data)
+        .map_err(|_| format!("sample {} is not UTF-8", chunk.path))?;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let (start, end) = (chunk.start_line as usize, chunk.end_line as usize);
+    if start == 0 || end < start || end > lines.len() {
+        return Err(format!(
+            "sample {} lines {start}..{end} outside {} lines",
+            chunk.path,
+            lines.len()
+        ));
+    }
+    let expected: String = lines[start - 1..end].concat();
+    if expected != chunk.snippet {
+        return Err(format!(
+            "sample {} lines {start}..{end} do not match stored snippet",
+            chunk.path
+        ));
+    }
+    Ok(())
 }
 
 fn open_repo(path: &Path) -> Result<gix::Repository, String> {
@@ -790,6 +919,83 @@ fn commit_and_reload(
 }
 
 impl Snapshot {
+    /// Every repo state marker in this reader view.
+    pub fn repo_states(&self) -> Result<BTreeMap<String, RepoState>, String> {
+        let q = TermQuery::new(
+            Term::from_field_text(self.f.kind, "state"),
+            IndexRecordOption::Basic,
+        );
+        let docs = self
+            .searcher
+            .search(&q, &DocSetCollector)
+            .map_err(|e| e.to_string())?;
+        let mut out = BTreeMap::new();
+        for addr in docs {
+            let doc: TantivyDocument = self.searcher.doc(addr).map_err(|e| e.to_string())?;
+            let Some(repo) = text_of(&doc, self.f.repo) else {
+                continue;
+            };
+            let stats = text_of(&doc, self.f.stats)
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            out.insert(
+                repo,
+                RepoState {
+                    commit: text_of(&doc, self.f.commit).unwrap_or_default(),
+                    rules: text_of(&doc, self.f.rules).unwrap_or_default(),
+                    stats,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Repo markers plus aggregated exclusion reasons from this reader view.
+    pub fn summary(&self) -> Result<IndexSummary, String> {
+        let repo_states = self.repo_states()?;
+        let mut skipped = BTreeMap::new();
+        for st in repo_states.values() {
+            for (reason, count) in &st.stats.skipped {
+                *skipped.entry(reason.clone()).or_default() += count;
+            }
+        }
+        Ok(IndexSummary {
+            repo_states,
+            skipped,
+        })
+    }
+
+    /// At most `limit` chunk documents for pre-switch sample read-back.
+    pub fn sample_chunks(&self, limit: usize) -> Result<Vec<SampleChunk>, String> {
+        let q = TermQuery::new(
+            Term::from_field_text(self.f.kind, "chunk"),
+            IndexRecordOption::Basic,
+        );
+        let docs = self
+            .searcher
+            .search(&q, &DocSetCollector)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for addr in docs.into_iter().take(limit) {
+            let doc: TantivyDocument = self.searcher.doc(addr).map_err(|e| e.to_string())?;
+            out.push(SampleChunk {
+                repo: text_of(&doc, self.f.repo).unwrap_or_default(),
+                path: text_of(&doc, self.f.path).unwrap_or_default(),
+                blob_oid: text_of(&doc, self.f.blob_oid).unwrap_or_default(),
+                start_line: doc
+                    .get_first(self.f.start_line)
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+                end_line: doc
+                    .get_first(self.f.end_line)
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+                snippet: text_of(&doc, self.f.snippet).unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+
     pub fn state(&self, repo: &str) -> Result<Option<RepoState>, String> {
         let q = BooleanQuery::new(vec![
             (
@@ -976,6 +1182,7 @@ impl Snapshot {
                 docs: Vec::new(),
                 glossary_only: false,
                 literal_truncated: false,
+                literal_verified: 0,
             });
         };
         let limit = gitfar_proto::SEARCH_CANDIDATE_POOL + 1;
@@ -1024,6 +1231,7 @@ impl Snapshot {
                 .then_with(|| a.start_line.cmp(&b.start_line))
         });
         let literal_truncated = hits.len() > gitfar_proto::SEARCH_CANDIDATE_POOL;
+        let literal_verified = hits.len().min(gitfar_proto::SEARCH_CANDIDATE_POOL);
         let docs = hits
             .into_iter()
             .take(gitfar_proto::SEARCH_CANDIDATE_POOL)
@@ -1033,6 +1241,7 @@ impl Snapshot {
             docs,
             glossary_only: false,
             literal_truncated,
+            literal_verified,
         })
     }
 
@@ -1210,6 +1419,7 @@ impl Snapshot {
                 docs: Vec::new(),
                 glossary_only: false,
                 literal_truncated: false,
+                literal_verified: 0,
             });
         }
         if let QueryMatcher::Literal(q) = &input.matcher {
@@ -1222,6 +1432,7 @@ impl Snapshot {
                     docs: strict,
                     glossary_only: false,
                     literal_truncated: false,
+                    literal_verified: 0,
                 });
             }
             if w.glossary_concepts.is_empty() {
@@ -1229,6 +1440,7 @@ impl Snapshot {
                     docs: Vec::new(),
                     glossary_only: false,
                     literal_truncated: false,
+                    literal_verified: 0,
                 });
             }
             let docs = self.search_words(input, &w.glossary_concepts, None)?;
@@ -1236,6 +1448,7 @@ impl Snapshot {
                 docs,
                 glossary_only: true,
                 literal_truncated: false,
+                literal_verified: 0,
             });
         }
         let Some(q) = self.basic_query(input) else {
@@ -1243,6 +1456,7 @@ impl Snapshot {
                 docs: Vec::new(),
                 glossary_only: false,
                 literal_truncated: false,
+                literal_verified: 0,
             });
         };
         let definition = match &input.matcher {
@@ -1313,6 +1527,7 @@ impl Snapshot {
             docs: hits,
             glossary_only: false,
             literal_truncated: false,
+            literal_verified: 0,
         })
     }
 }

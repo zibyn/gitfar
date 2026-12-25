@@ -2,7 +2,10 @@
 //!
 //! Layout under `cache_dir`: `lock` (single-process file lock), `tmp/<n>` (clones in progress,
 //! wiped at startup), `repos/<规范 URL>.git` (finished full bare clones, each with a `gitfar-access`
-//! touch file whose mtime is the last access, and a `gitfar-gc` file whose mtime is the last full gc).
+//! touch file whose mtime is the last access, and a `gitfar-gc` file whose mtime is the last full gc),
+//! and the separate persistent search index tree (`search` link -> `search.generations/*`, plus
+//! `search.manifest.json`), whose active, building and retained rollback bytes all count toward
+//! `disk_budget` and `disk_used_bytes`.
 //!
 //! The cache reads its config live (SIGHUP applies) and enforces `disk_budget` (LRU 淘汰), `disk_min_free`
 //! (`cache_full`) and runs the daily maintenance window from [`RepoCache::tick`].
@@ -243,12 +246,15 @@ impl RepoCache {
         v
     }
 
-    /// Disk usage against the budget and floor. Walks the cache dir.
+    /// Disk usage against the budget and floor. Walks the cache dir, including every persistent
+    /// search index generation (active, building and retained rollback) exactly once.
     pub fn disk(&self) -> DiskStatus {
         let cfg = self.config();
         let repos = self.repos();
         let size = |url: &String| dir_size(&self.path(url));
-        let used = dir_size(&self.root.join("tmp")) + repos.iter().map(size).sum::<u64>();
+        let index = crate::search::index_usage(&self.root);
+        let used =
+            dir_size(&self.root.join("tmp")) + repos.iter().map(size).sum::<u64>() + index.total;
         let warm: u64 = repos
             .iter()
             .filter(|u| cfg.warm_list.contains(u))
@@ -264,6 +270,7 @@ impl RepoCache {
             cache_full: self.disk_low(),
             warm_list_bytes: warm,
             warm_list_over_budget: warm > cfg.cache.disk_budget,
+            index_bytes: index.total,
         }
     }
 
@@ -813,7 +820,7 @@ impl RepoCache {
     }
 
     /// Free disk under the cache dir is below `disk_min_free`.
-    fn disk_low(&self) -> bool {
+    pub(crate) fn disk_low(&self) -> bool {
         match rustix::fs::statvfs(&self.root) {
             Ok(s) => s.f_bavail.saturating_mul(s.f_frsize) < self.config().cache.disk_min_free,
             Err(e) => {
@@ -856,7 +863,9 @@ impl RepoCache {
             })
             .collect();
         let budget = cfg.cache.disk_budget;
-        let mut total = dir_size(&self.root.join("tmp")) + repos.iter().map(|r| r.1).sum::<u64>();
+        let mut total = dir_size(&self.root.join("tmp"))
+            + repos.iter().map(|r| r.1).sum::<u64>()
+            + crate::search::index_usage(&self.root).total;
         if total <= budget {
             return;
         }
@@ -946,6 +955,8 @@ pub struct DiskStatus {
     pub cache_full: bool,
     pub warm_list_bytes: u64,
     pub warm_list_over_budget: bool,
+    /// Bytes held by persistent search index directories (active, building, rollback).
+    pub index_bytes: u64,
 }
 
 /// Why a clone failed, as the clone queue acts on it.
@@ -991,7 +1002,7 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 }
 
 /// Apparent bytes of every file under `dir`; 0 if it is gone.
-fn dir_size(dir: &Path) -> u64 {
+pub(crate) fn dir_size(dir: &Path) -> u64 {
     fs::read_dir(dir)
         .into_iter()
         .flatten()

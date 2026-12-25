@@ -27,6 +27,7 @@ cargo build --release -p gitfard -p gitfar   # 产物在 target/release/
 - `allowlist`：允许检索的规范 URL 前缀。不在其中的仓库一律 `not_found`。
 - `denylist`：在允许列表内排除的规范 URL 前缀，拒绝优先，命中同样返回 `not_found`。例如 `allowlist = ["github.com"]` 配 `denylist = ["github.com/huge-org"]`。
 - `cache_dir` **必须挂持久卷**。它可以重建，但要重新克隆所有仓库，很慢。同一缓存目录只能有一个 `gitfard` 进程（文件锁）。
+- 跨仓检索索引与裸克隆、临时目录分开：`cache_dir/search` 是指向 `cache_dir/search.generations/gen-*` 的符号链接，`cache_dir/search.manifest.json` 记录当前与前一代（保留的回退目录）。索引写入、构建中和保留的回退目录都计入 `disk_budget`、LRU 淘汰和 `disk_used_bytes`，只统计一次；低于 `disk_min_free` 时暂停索引写入与重建，已缓存数据仍可读。`[search]` 的 `index_threads`、`writer_memory`（每个线程至少 15MB）重启生效，`queue_limit` 可热加载；后台对账会把重复或超出上限的任务合并成整轮对账。
 - `admin_listen` 不鉴权，只能放在内网或只让 Prometheus 访问。镜像示例写 `0.0.0.0:9090` 是为了容器端口映射，裸机部署请用 `127.0.0.1:9090`。
 - `public_hosts`：MCP 客户端请求的 `Host` 头（走反向代理时是代理转发过来的 Host）。为空时 `/mcp` 只接受 loopback。
 - `allowed_origins`：带 scheme 的 Origin，例如 `https://gitfar.example.com`。不带 `Origin` 的请求（CLI、Claude Code）总是放行。
@@ -101,7 +102,7 @@ Kubernetes ingress 同理：TLS 在 ingress 终止，后端指向 8080；管理�
 kill -HUP "$(pidof gitfard)"     # 或 docker kill -s HUP gitfard
 ```
 
-重新加载允许列表、拒绝列表、仓库凭证、预热列表、客户端访问令牌、TTL、限速参数、磁盘预算、维护窗口、截止时间。监听地址、`cache_dir`、`scan_threads`、`blob_lru`、`public_hosts`、`allowed_origins` 需要重启。新配置校验失败时保留旧配置，并记一条错误日志，所以每次 SIGHUP 后看一眼日志。
+重新加载允许列表、拒绝列表、仓库凭证、预热列表、客户端访问令牌、TTL、限速参数、磁盘预算、维护窗口、截止时间、`[search].repos`、`[search].glossary`、`[search].queue_limit`。监听地址、`cache_dir`、`scan_threads`、`blob_lru`、`public_hosts`、`allowed_origins`、`[search].index_threads`、`[search].writer_memory` 需要重启。新配置校验失败时保留旧配置，并记一条错误日志，所以每次 SIGHUP 后看一眼日志。每次成功 SIGHUP 都会排入一次搜索索引对账（也会清理移出清单的仓库）。
 
 仓库凭证轮换、移除转为匿名或最长匹配前缀变化后，受影响的仓库在服务新请求前会用新的访问方式重新验证一次，旧访问方式的成功记录不会沿用。凭证被上游拒绝时，已授权的仓库返回 `upstream_unavailable`，直到同一访问方式刷新成功；仅修改无关配置不会触发重新验证。拒绝列表、令牌范围和令牌吊销对热加载后的新请求立即生效，鉴权与配置授权始终先于缓存。
 
@@ -122,15 +123,27 @@ gitfard token new --id alice-laptop --scope github.com/acme --expires 2027-01-01
 
 ## 6. 缓存丢失
 
-不做备份。缓存目录丢失或换新卷后，预热列表中的仓库会在启动时**全部重新克隆**，其余仓库在首次请求时克隆。预热列表很大时会对上游形成一次流量高峰，可能触发上游限速（冷却）。可以先缩小 `warm_list` 启动，再分批加回并 SIGHUP。
+不做备份。缓存目录丢失或换新卷后，预热列表中的仓库会在启动时**全部重新克隆**，其余仓库在首次请求时克隆。预热列表很大时会对上游形成一次流量高峰，可能触发上游限速（冷却）。可以先缩小 `warm_list` 启动，再分批加回并 SIGHUP。索引目录也无需备份：`search` 丢失或 schema/规则不兼容时会按当前 `[search].repos` 与 `warm_list` 在独立目录重建，失败不会覆盖旧目录。重启时以 `search` 符号链接和 `search.manifest.json` 确定最后一次成功切换的代际。
 
 持久化的裸克隆只证明过去成功访问过，不能单独证明当前凭证仍可读。进程重启（或凭证变化）后，每个仓库的首次请求或预热会用当前访问方式做一次刷新验证；验证成功前不返回旧提交，并发请求共用这一次刷新，验证成功后 TTL 内不再回源。代价是重启或凭证变化后的首批请求可能多等一次 fetch（受 `fetch_timeout` 限制），以换取每次读取都不必回源校验。已按当前访问方式验证过的仓库，普通网络超时或主机冷却时仍可读取最后一次成功解析的提交；认证失败则立即拒读。
 
 ## 7. 监控与告警
 
-管理监听地址提供 `/metrics`（OpenMetrics）、`/status`（JSON）、`/healthz`、`/readyz`。`/readyz` 只检查配置已加载、缓存目录可写、git 可用；上游冷却与 `cache_full` 不影响就绪。
+管理监听地址提供 `/metrics`（OpenMetrics）、`/status`（JSON）、`/healthz`、`/readyz`。`/readyz` 只检查配置已加载、缓存目录可写、git 可用；上游冷却、`cache_full`、索引重建或暂停都**不**影响就绪，也不影响六个单仓原语。
 
-推荐告警规则在 `deploy/alerts.yml`（`promtool check rules deploy/alerts.yml`），覆盖 spec §6.5：`cache_full` 持续、host 冷却超过 30 分钟、预热列表超出磁盘预算、预热仓库连续 fetch 失败、克隆队列积压、空闲磁盘逼近硬下限。阈值按部署调整。
+`/status` 的 `search` 对象报告索引阶段：`disabled`（未启用）、`building`（初建或规则重建中）、`ready`、`lagging`（有仓库未就绪、提交落后或上次失败）、`paused`（如 `reason: "low_disk"`），以及 `queue_depth`、`indexed_repos`、`lagging_repos`、`last_success_unix`、`publish_lag_seconds`、`generation`、`rollback_available`、`index_bytes`（active/building/rollback/total）与 `excluded`（按原因的排除计数）。
+
+`/metrics` 新增 `gitfar_search_state`、`gitfar_search_paused{reason}`、`gitfar_search_queue_depth`、`gitfar_search_publishes_total{result}`、`gitfar_search_rebuilds_total{result}`、`gitfar_search_publish_lag_seconds`、`gitfar_search_last_publish_timestamp_seconds`、`gitfar_search_index_bytes{kind}`、`gitfar_search_excluded_files{reason}`、`gitfar_search_requests_total{mode,code}`、`gitfar_search_duration_seconds{mode,code}`、`gitfar_search_literal_verified_total` 与 `gitfar_search_literal_verification_truncated_total`；所有标签都是固定枚举，不含查询文本或路径。
+
+诊断步骤：
+
+1. `curl -s http://127.0.0.1:9090/status | jq .search` 看阶段、积压、最后成功发布与排除原因；`/metrics` 看标签化指标和告警。
+2. `paused` 且 `reason=low_disk`：检查缓存卷剩余空间与 `disk_min_free`。此时停止新的克隆、索引写入与重建，但已缓存搜索与单仓读取继续可用；调大卷或调低下限后下一次对账/预热自动恢复。
+3. `lagging`：结合日志里的 `search index update failed` / `rebuild failed` 与 `lagging_repos` 排查 Git 对象可读性、凭证和上游限速。重建失败保留原目录；修正后等待周期对账或 SIGHUP。
+4. 规则或 schema 变化：后台在 `search.generations/build-*` 构建新代际（`index_bytes.building`），校验标记、抽样补读和当前清单后原子切换；期间旧快照继续服务，切换后保留上一代（`rollback_available=true`）。
+5. 回退：停进程，读取 `cache_dir/search.manifest.json` 的 `previous`，把 `cache_dir/search` 符号链接指向 `search.generations/<previous>`（或反过来切回原代际），再启动。回退仍按当前配置授权过滤：已撤权、移出 `search.repos`/允许列表或解析提交不可读的内容不会重现。关闭检索只需设 `[search].repos = []` 并 SIGHUP，`/v2/search_code` 返回 404，单仓原语不受影响。
+
+推荐告警规则在 `deploy/alerts.yml`（`promtool check rules deploy/alerts.yml`），覆盖 spec §6.5 及索引运维：`cache_full` 持续、host 冷却超过 30 分钟、预热列表超出磁盘预算、预热仓库连续 fetch 失败、克隆队列积压、空闲磁盘逼近硬下限、索引因低磁盘暂停、发布持续滞后、重建失败与后台队列积压。阈值按部署调整。
 
 ```yaml
 # prometheus.yml

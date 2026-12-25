@@ -51,6 +51,21 @@ pub(crate) struct Metrics {
     scan_threads: Gauge,
     git_procs: Gauge,
     git_limit: Gauge,
+    search_queue_depth: Gauge,
+    pub search_publishes: Family<Labels, Counter>,
+    pub search_rebuilds: Family<Labels, Counter>,
+    search_publish_lag: Gauge<f64, AtomicU64>,
+    search_last_success: Gauge,
+    search_index_bytes: Family<Labels, Gauge>,
+    search_excluded: Family<Labels, Gauge>,
+    search_state: Family<Labels, Gauge>,
+    search_paused: Family<Labels, Gauge>,
+    pub search_requests: Family<Labels, Counter>,
+    pub search_duration: Family<Labels, Histogram, fn() -> Histogram>,
+    pub search_literal_verified: Counter,
+    pub search_literal_truncated: Counter,
+    /// Serialises sampled-gauge refresh and exposition so one scrape is self-consistent.
+    scrape: Mutex<()>,
 }
 
 pub(crate) static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
@@ -85,6 +100,22 @@ pub(crate) static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         scan_threads: Gauge::default(),
         git_procs: Gauge::default(),
         git_limit: Gauge::default(),
+        search_queue_depth: Gauge::default(),
+        search_publishes: Family::default(),
+        search_rebuilds: Family::default(),
+        search_publish_lag: Gauge::default(),
+        search_last_success: Gauge::default(),
+        search_index_bytes: Family::default(),
+        search_excluded: Family::default(),
+        search_state: Family::default(),
+        search_paused: Family::default(),
+        search_requests: Family::default(),
+        search_duration: Family::new_with_constructor(|| {
+            Histogram::new([0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0])
+        }),
+        search_literal_verified: Counter::default(),
+        search_literal_truncated: Counter::default(),
+        scrape: Mutex::default(),
     };
     macro_rules! reg {
         ($($name:literal, $help:literal, $field:ident;)*) => {
@@ -117,6 +148,19 @@ pub(crate) static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         "scan_threads_busy", "Scan pool threads currently scanning a file", scan_busy;
         "git_processes", "git CLI children running for log/show/blame", git_procs;
         "git_processes_limit", "Limit on git CLI children for log/show/blame", git_limit;
+        "search_queue_depth", "Search background jobs waiting or coalesced into a full pass", search_queue_depth;
+        "search_publishes", "Finished search index reconciliation/publication jobs by result", search_publishes;
+        "search_rebuilds", "Side-by-side search index rebuilds by result", search_rebuilds;
+        "search_publish_lag_seconds", "Seconds since the last successful search index publication while behind", search_publish_lag;
+        "search_last_publish_timestamp_seconds", "Unix time of the last successful search index publication", search_last_success;
+        "search_index_bytes", "Persistent search index bytes by lifecycle (active, building, rollback)", search_index_bytes;
+        "search_excluded_files", "Files excluded from the current search index by reason", search_excluded;
+        "search_state", "Current search index lifecycle state (disabled, building, ready, lagging, paused)", search_state;
+        "search_paused", "1 while search index writes are paused for the given reason", search_paused;
+        "search_requests", "search_code requests by final mode and code", search_requests;
+        "search_duration_seconds", "search_code latency by final mode and code", search_duration;
+        "search_literal_verification_truncated", "Literal queries whose candidate pool was truncated before verbatim verification", search_literal_truncated;
+        "search_literal_verified", "Literal candidate snippets verified verbatim", search_literal_verified;
     }
     Metrics { registry: r, ..m }
 });
@@ -154,13 +198,60 @@ async fn metrics(State((_, cache)): St) -> impl IntoResponse {
                 .set(left.map_or(0.0, |d| d.as_secs_f64()));
         }
     }
-    if let Ok(d) = tokio::task::spawn_blocking(move || cache.disk()).await {
+    let search = cache.search_index().clone();
+    let io = tokio::task::spawn_blocking(move || {
+        let disk = cache.disk();
+        let status = search.status(&cache);
+        (disk, status)
+    })
+    .await;
+    let _scrape = m.scrape.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok((d, s)) = io {
         m.disk_used.set(d.used as i64);
         m.disk_budget.set(d.budget as i64);
         m.disk_free.set(d.free as i64);
         m.disk_min_free.set(d.min_free as i64);
         m.cache_full.set(d.cache_full as i64);
         m.warm_over_budget.set(d.warm_list_over_budget as i64);
+        m.search_queue_depth.set(s.queue_depth as i64);
+        m.search_publish_lag.set(s.publish_lag_seconds);
+        m.search_last_success
+            .set(s.last_success_unix.unwrap_or(0) as i64);
+        for (kind, bytes) in [
+            ("active", s.index_bytes.active),
+            ("building", s.index_bytes.building),
+            ("rollback", s.index_bytes.rollback),
+        ] {
+            m.search_index_bytes
+                .get_or_create(&vec![("kind", kind.to_owned())])
+                .set(bytes as i64);
+        }
+        for state in ["disabled", "building", "ready", "lagging", "paused"] {
+            m.search_state
+                .get_or_create(&vec![("state", state.to_owned())])
+                .set((s.state == state) as i64);
+        }
+        m.search_paused
+            .get_or_create(&vec![("reason", "low_disk".to_owned())])
+            .set((s.reason == Some("low_disk")) as i64);
+        for reason in [
+            "unreadable_path",
+            "too_large",
+            "binary",
+            "non_utf8",
+            "long_line",
+            "not_regular",
+        ] {
+            let count = s.excluded.get(reason).copied().unwrap_or(0);
+            m.search_excluded
+                .get_or_create(&vec![("reason", reason.to_owned())])
+                .set(count as i64);
+        }
+        for (reason, count) in &s.excluded {
+            m.search_excluded
+                .get_or_create(&vec![("reason", reason.clone())])
+                .set(*count as i64);
+        }
     }
     let (bytes, capacity, threads) = crate::exec::grep::stats();
     m.blob_bytes.set(bytes as i64);
@@ -192,8 +283,24 @@ async fn status(State((_, cache)): St) -> Json<serde_json::Value> {
         .into_iter()
         .map(|(host, left)| serde_json::json!({"host": host, "remaining_seconds": left.as_secs()}))
         .collect();
-    let disk = tokio::task::spawn_blocking(move || cache.disk()).await.ok();
-    Json(serde_json::json!({"clone_queue": queue, "cooldowns": cooldowns, "disk": disk}))
+    let search = cache.search_index().clone();
+    let cache2 = cache.clone();
+    let io = tokio::task::spawn_blocking(move || {
+        let disk = cache2.disk();
+        let search = search.status(&cache2);
+        (disk, search)
+    })
+    .await;
+    let (disk, search_status) = match io {
+        Ok((disk, search)) => (Some(disk), Some(search)),
+        Err(_) => (None, None),
+    };
+    Json(serde_json::json!({
+        "clone_queue": queue,
+        "cooldowns": cooldowns,
+        "disk": disk,
+        "search": search_status,
+    }))
 }
 
 /// Config loaded (it is, or we would not be running), cache dir writable, git runnable.

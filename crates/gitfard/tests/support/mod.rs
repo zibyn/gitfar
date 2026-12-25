@@ -61,6 +61,9 @@ pub struct ConfigSpec {
     pub glossary: BTreeMap<String, Vec<String>>,
     pub tokens: Vec<TokenSpec>,
     pub extra: String,
+    pub disk_budget: String,
+    pub disk_min_free: String,
+    pub search_extra: String,
 }
 
 impl ConfigSpec {
@@ -73,7 +76,26 @@ impl ConfigSpec {
             glossary: BTreeMap::new(),
             tokens: vec![TokenSpec::global()],
             extra: String::new(),
+            disk_budget: "1GB".to_owned(),
+            disk_min_free: "0B".to_owned(),
+            search_extra: String::new(),
         }
+    }
+
+    pub fn disk_budget(mut self, value: &str) -> Self {
+        self.disk_budget = value.to_owned();
+        self
+    }
+
+    pub fn disk_min_free(mut self, value: &str) -> Self {
+        self.disk_min_free = value.to_owned();
+        self
+    }
+
+    /// Extra `[search]` keys, written after `repos` (e.g. `index_threads = 1`).
+    pub fn search_extra(mut self, extra: &str) -> Self {
+        self.search_extra = extra.to_owned();
+        self
     }
 
     pub fn search_repos(mut self, repos: Option<&[&str]>) -> Self {
@@ -303,6 +325,24 @@ impl Fixture {
         // settled search state without racing the single writer. The server's real queries do not
         // wait; they observe whatever was published at that instant.
         self.cache.search_index().wait_idle().await;
+        let (status, value) = self.request_nowait(method, path, token, body).await;
+        if path != "/v2/search_code" {
+            // Requests such as /v1/list and /v1/read may have triggered a refresh, enqueueing
+            // publication; settle it before returning to the test.
+            self.cache.search_index().wait_idle().await;
+        }
+        (status, value)
+    }
+
+    /// [`Fixture::request`] without waiting for background publication before or after; used to
+    /// observe requests while a rebuild is in progress.
+    pub async fn request_nowait(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(path);
         if let Some(t) = token {
             req = req.header("authorization", format!("Bearer {t}"));
@@ -319,11 +359,6 @@ impl Fixture {
             .oneshot(req)
             .await
             .unwrap();
-        if path != "/v2/search_code" {
-            // Requests such as /v1/list and /v1/read may have triggered a refresh, enqueueing
-            // publication; settle it before returning to the test.
-            self.cache.search_index().wait_idle().await;
-        }
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let value = if bytes.is_empty() {
@@ -333,6 +368,17 @@ impl Fixture {
                 .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
         };
         (status, value)
+    }
+
+    /// Admin GET without waiting on background search work.
+    pub async fn admin_nowait(&self, path: &str) -> (StatusCode, String) {
+        let resp = gitfard::admin::router(self.config.clone(), self.cache.clone())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
     pub async fn call(&self, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
@@ -373,6 +419,17 @@ impl Fixture {
         }
         self.call(token, "/v1/read", body).await
     }
+
+    /// Admin listener GET (`/metrics`, `/status`, `/readyz`, …); returns status and text body.
+    pub async fn admin(&self, path: &str) -> (StatusCode, String) {
+        let resp = gitfard::admin::router(self.config.clone(), self.cache.clone())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
 }
 
 fn render_config(cache_dir: &Path, spec: &ConfigSpec) -> String {
@@ -389,21 +446,27 @@ fn render_config(cache_dir: &Path, spec: &ConfigSpec) -> String {
     out += &format!(
         "warm_list = [{}]\n\
          [server]\nlisten = \"127.0.0.1:0\"\ncache_dir = {:?}\n\
-         [cache]\ndisk_budget = \"1GB\"\ndisk_min_free = \"0B\"\n",
+         [cache]\ndisk_budget = {:?}\ndisk_min_free = {:?}\n",
         list(&spec.warm_list),
-        cache_dir.display().to_string()
+        cache_dir.display().to_string(),
+        spec.disk_budget,
+        spec.disk_min_free
     );
     if !spec.extra.is_empty() {
         out += &spec.extra;
         out.push('\n');
     }
+    if spec.search_repos.is_some() || !spec.search_extra.is_empty() || !spec.glossary.is_empty() {
+        out += "[search]\n";
+    }
     if let Some(repos) = &spec.search_repos {
-        out += &format!("[search]\nrepos = [{}]\n", list(repos));
+        out += &format!("repos = [{}]\n", list(repos));
+    }
+    if !spec.search_extra.is_empty() {
+        out += &spec.search_extra;
+        out.push('\n');
     }
     if !spec.glossary.is_empty() {
-        if spec.search_repos.is_none() {
-            out += "[search]\n";
-        }
         out += "[search.glossary]\n";
         for (word, aliases) in &spec.glossary {
             out += &format!("{word:?} = [{}]\n", list(aliases));
