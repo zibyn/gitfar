@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use axum::http::request::Parts;
 use gitfar_proto::{
-    ErrorBody, ErrorCode, Primitive, SearchCoverage, SearchRequest, SearchResponse,
+    ErrorBody, ErrorCode, Primitive, PrimitiveResponse, SearchCoverage, SearchRequest,
+    SearchResponse,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -87,19 +88,20 @@ fn error_tool_result(e: ErrorBody) -> CallToolResult {
     ))])
 }
 
-fn tool_result(res: Result<Value, ErrorBody>) -> CallToolResult {
+fn tool_result(res: Result<PrimitiveResponse, ErrorBody>) -> CallToolResult {
     let r = match res {
         Ok(r) => r,
         Err(e) => return error_tool_result(e),
     };
-    let sha = r["resolved_commit"].as_str().unwrap_or_default();
-    let footer = match r["next"].as_str() {
+    let sha = r.resolved_commit();
+    let footer = match r.next() {
         Some(next) => format!("[resolved_commit={sha} truncated=true next={next}]"),
         None => format!("[resolved_commit={sha}]"),
     };
-    let text = format!("{}{footer}", r["text"].as_str().unwrap_or_default());
+    let text = format!("{}{footer}", r.text());
+    let structured = serde_json::to_value(&r).expect("primitive response serializes");
     let mut out = CallToolResult::success(vec![ContentBlock::text(text)]);
-    out.structured_content = Some(r);
+    out.structured_content = Some(structured);
     out
 }
 
