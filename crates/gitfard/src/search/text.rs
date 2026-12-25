@@ -10,7 +10,7 @@ pub const MAX_LINE_CHARS: usize = 3200;
 pub const MAX_SEGMENT_LINES: usize = 80;
 pub const MAX_SEGMENT_CHARS: usize = 3200;
 /// Stored in every repo state document; a change forces whole-repo replacement.
-pub const RULES: &str = "definitions-v1";
+pub const RULES: &str = "definitions-v2";
 
 /// Anything that is not a plain identifier segment cannot name a definition owner.
 fn is_identifier(value: &str) -> bool {

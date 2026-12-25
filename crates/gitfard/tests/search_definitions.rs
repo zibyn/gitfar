@@ -166,9 +166,9 @@ pub fn second_fn() {\n\
 }\n\
 \n\
 const BOTTOM: &str = \"BOTTOM_CONST_WORD\";\n";
-    let python = b"UNSUPPORTED_LANG_WORD = \"kept lexically\"\n\
-def py_fn():\n\
-    return \"PY_FN_BODY\"\n";
+    let ruby = b"UNSUPPORTED_LANG_WORD = \"kept lexically\"\n\
+def ruby_fn():\n\
+    return \"RUBY_FN_BODY\"\n";
     let broken = b"// BROKEN_FILE_HEAD\n\
 const BROKEN_OK_WORD: &str = \"BROKEN_OK_WORD\";\n\
 \n\
@@ -183,7 +183,7 @@ fn broken_fn() {\n\
     let repos: support::Repos<'_> = &[
         (
             FALLBACK_ALPHA,
-            &[("src/sections.rs", sections), ("src/notes.py", python)],
+            &[("src/sections.rs", sections), ("src/notes.rb", ruby)],
         ),
         (FALLBACK_BETA, &[("src/broken.rs", broken)]),
     ];
@@ -207,7 +207,7 @@ async fn fallback_keeps_non_function_text() {
         ("TOP_CONST_WORD", "src/sections.rs", "rust"),
         ("BETWEEN_CONST_WORD", "src/sections.rs", "rust"),
         ("BOTTOM_CONST_WORD", "src/sections.rs", "rust"),
-        ("UNSUPPORTED_LANG_WORD", "src/notes.py", "python"),
+        ("UNSUPPORTED_LANG_WORD", "src/notes.rb", "text"),
     ] {
         let mut body = alpha();
         body["query"] = json!(word);
@@ -222,7 +222,7 @@ async fn fallback_keeps_non_function_text() {
         let expected_src = if lang == "rust" {
             &sections
         } else {
-            &fx.upstream_lines(FALLBACK_ALPHA, alpha_sha, "src/notes.py")
+            &fx.upstream_lines(FALLBACK_ALPHA, alpha_sha, "src/notes.rb")
         };
         let (start, end, expected) = read_back(&fx, hit);
         assert_eq!(expected, expected_src[start - 1..end].to_vec(), "{hit}");
@@ -248,14 +248,14 @@ async fn fallback_keeps_non_function_text() {
         assert_eq!(d["diagnostics"]["warnings"], json!([]), "{d}");
     }
 
-    // Unsupported Python functions also stay out of definition results.
-    let py_def = fx
+    // Unsupported languages also stay out of definition results.
+    let ruby_def = fx
         .search_ok(
             GOOD_TOKEN,
-            json!({"query": "py_fn", "mode": "definition", "repos": [FALLBACK_ALPHA]}),
+            json!({"query": "ruby_fn", "mode": "definition", "repos": [FALLBACK_ALPHA]}),
         )
         .await;
-    assert_eq!(py_def["hits"], json!([]), "{py_def}");
+    assert_eq!(ruby_def["hits"], json!([]), "{ruby_def}");
 
     // Valid Rust definitions are still found on the same repo.
     for name in ["first_fn", "second_fn"] {
