@@ -146,7 +146,7 @@ fn poison_rules(cache_dir: &Path, repo: &str, rules: &str) {
         .unwrap()
         .to_owned();
     let state_key = format!("state:{}:{repo}", repo.len());
-    let mut writer = index.writer(50_000_000).unwrap();
+    let mut writer = support::open_index_writer(&index, 50_000_000);
     writer.delete_term(Term::from_field_text(field("file_key"), &state_key));
     let mut new_state = TantivyDocument::new();
     new_state.add_text(field("kind"), "state");
@@ -1238,7 +1238,9 @@ async fn background_queue_depth_is_bounded_and_coalesces() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let status = search_status(&fx).await;
-        if status["running"] == true {
+        // `running` is set at enqueue time; wait until the worker has dequeued ALPHA and is
+        // blocked on the repo lock so later schedules land in the pending queue.
+        if status["running"] == true && status["queue_depth"] == 0 {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "{status}");

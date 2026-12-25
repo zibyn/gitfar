@@ -676,7 +676,7 @@ fn poison_old_rules(cache_dir: &std::path::Path, repo: &str) {
         .to_owned();
     let state_key = format!("state:{}:{repo}", repo.len());
 
-    let mut writer = index.writer(50_000_000).unwrap();
+    let mut writer = support::open_index_writer(&index, 50_000_000);
     writer.delete_term(Term::from_field_text(field("repo"), repo));
     let mut new_state = TantivyDocument::new();
     new_state.add_text(field("kind"), "state");

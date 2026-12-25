@@ -20,6 +20,22 @@ use tower::ServiceExt;
 pub const GOOD_TOKEN: &str = "gfr_good";
 pub const SCOPED_TOKEN: &str = "gfr_old";
 
+/// Opens a Tantivy index writer, retrying briefly if a sibling test's child process is
+/// momentarily holding an inherited writer-lock file descriptor.
+pub fn open_index_writer(index: &tantivy::Index, memory: usize) -> tantivy::IndexWriter {
+    let mut attempts = 0;
+    loop {
+        match index.writer(memory) {
+            Ok(writer) => return writer,
+            Err(tantivy::TantivyError::LockFailure(..)) if attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("open index writer: {e}"),
+        }
+    }
+}
+
 /// One `[[client_tokens]]` entry: the raw token is used by requests, the hash is configured.
 #[derive(Clone)]
 pub struct TokenSpec {

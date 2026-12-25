@@ -700,9 +700,22 @@ impl Engine {
 }
 
 fn new_writer(index: &Index, limits: WriterLimits) -> Result<IndexWriter, String> {
-    index
-        .writer_with_num_threads(limits.threads.max(1), limits.memory as usize)
-        .map_err(|e| e.to_string())
+    let threads = limits.threads.max(1);
+    let memory = limits.memory as usize;
+    // A child process forked while a writer was open can briefly inherit its file descriptor
+    // (CLOEXEC closes it only at exec) and keep the writer flock busy. Retry briefly before
+    // reporting the lock as held by another writer.
+    let mut retries = 0;
+    loop {
+        match index.writer_with_num_threads(threads, memory) {
+            Ok(writer) => return Ok(writer),
+            Err(tantivy::TantivyError::LockFailure(..)) if retries < 50 => {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 fn reader_for(index: &Index) -> Result<IndexReader, String> {
@@ -1722,3 +1735,30 @@ pub fn commit_readable(repo_path: &Path, commit: &str) -> bool {
 
 /// Shared engine slot: created lazily only when search is enabled and there is work to publish.
 pub type Shared = Mutex<Option<Engine>>;
+
+#[cfg(test)]
+mod lock_retry_test {
+    use super::*;
+
+    #[test]
+    fn open_existing_waits_for_a_briefly_inherited_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = WriterLimits {
+            threads: 4,
+            memory: 60_000_000,
+        };
+        drop(Engine::create_at(dir.path(), limits, false).unwrap());
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(".tantivy-writer.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            drop(lock);
+        });
+        let opened = Engine::open_existing(dir.path(), limits);
+        release.join().unwrap();
+        assert!(matches!(opened, Ok(OpenExisting::Ready(_))));
+    }
+}
