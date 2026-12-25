@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use axum::http::request::Parts;
-use gitfar_proto::{ErrorBody, Primitive};
+use gitfar_proto::{
+    ErrorBody, ErrorCode, Primitive, SearchCoverage, SearchRequest, SearchResponse,
+};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -76,17 +78,19 @@ fn input_schema(p: Primitive) -> Arc<JsonObject> {
     Arc::new(o)
 }
 
+fn error_tool_result(e: ErrorBody) -> CallToolResult {
+    let code = serde_json::to_value(e.error.code).unwrap_or_default();
+    let code = code.as_str().unwrap_or("internal");
+    CallToolResult::error(vec![ContentBlock::text(format!(
+        "{code}: {}",
+        e.error.message
+    ))])
+}
+
 fn tool_result(res: Result<Value, ErrorBody>) -> CallToolResult {
     let r = match res {
         Ok(r) => r,
-        Err(e) => {
-            let code = serde_json::to_value(e.error.code).unwrap_or_default();
-            let code = code.as_str().unwrap_or("internal");
-            return CallToolResult::error(vec![ContentBlock::text(format!(
-                "{code}: {}",
-                e.error.message
-            ))]);
-        }
+        Err(e) => return error_tool_result(e),
     };
     let sha = r["resolved_commit"].as_str().unwrap_or_default();
     let footer = match r["next"].as_str() {
@@ -97,6 +101,81 @@ fn tool_result(res: Result<Value, ErrorBody>) -> CallToolResult {
     let mut out = CallToolResult::success(vec![ContentBlock::text(text)]);
     out.structured_content = Some(r);
     out
+}
+
+fn enum_name<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Plain-text content for `search_code`: every hit's read coordinates and source, then diagnostics.
+/// Deliberately no single-repo `[resolved_commit=…]` footer: hits span repositories and commits.
+fn search_text(resp: &SearchResponse) -> String {
+    let mut out = String::new();
+    for hit in &resp.hits {
+        out.push_str(&format!(
+            "{} {}:{}-{} {}\n",
+            hit.repo, hit.path, hit.start_line, hit.end_line, hit.resolved_commit
+        ));
+        out.push_str(&hit.snippet);
+        if !hit.snippet.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    let warnings = if resp.diagnostics.warnings.is_empty() {
+        "none".to_owned()
+    } else {
+        resp.diagnostics
+            .warnings
+            .iter()
+            .map(enum_name)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let coverage = enum_name(&resp.diagnostics.coverage);
+    out.push_str(&format!(
+        "[route={} coverage={coverage} warnings={warnings}]\n",
+        resp.diagnostics.route.name()
+    ));
+    if resp.hits.is_empty() && resp.diagnostics.coverage != SearchCoverage::Ready {
+        out.push_str(&format!(
+            "note: coverage is {coverage}; zero hits do not prove the code is absent\n"
+        ));
+    }
+    out
+}
+
+fn search_tool_result(res: Result<SearchResponse, ErrorBody>) -> CallToolResult {
+    let r = match res {
+        Ok(r) => r,
+        Err(e) => return error_tool_result(e),
+    };
+    let structured = serde_json::to_value(&r).expect("search response serializes");
+    let mut out = CallToolResult::success(vec![ContentBlock::text(search_text(&r))]);
+    out.structured_content = Some(structured);
+    out
+}
+
+fn search_description() -> &'static str {
+    "Searches REMOTE repositories (optional repos filter), not the local workspace. Returns ranked \
+     code snippets with each hit's repo URL, full resolved_commit, path and line range; read a hit \
+     with read(repo, rev=resolved_commit, path, start_line, end_line). For exhaustive or regex \
+     results, use the single-repository grep tool."
+}
+
+fn search_tool() -> Tool {
+    let input = rmcp::schemars::schema_for!(SearchRequest)
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let output = rmcp::schemars::schema_for!(SearchResponse)
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    Tool::new("search_code", search_description(), Arc::new(input))
+        .with_raw_output_schema(Arc::new(output))
 }
 
 impl ServerHandler for Mcp {
@@ -110,12 +189,18 @@ impl ServerHandler for Mcp {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let tools = Primitive::ALL.map(|p| {
-            let out = p.response_schema().as_object().cloned().unwrap_or_default();
-            Tool::new(p.name(), description(p), input_schema(p))
-                .with_raw_output_schema(Arc::new(out))
-        });
-        Ok(ListToolsResult::with_all_items(tools.to_vec()))
+        let mut tools: Vec<Tool> = Primitive::ALL
+            .iter()
+            .map(|&p| {
+                let out = p.response_schema().as_object().cloned().unwrap_or_default();
+                Tool::new(p.name(), description(p), input_schema(p))
+                    .with_raw_output_schema(Arc::new(out))
+            })
+            .collect();
+        if self.config.current().search.is_enabled() {
+            tools.push(search_tool());
+        }
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
@@ -123,6 +208,26 @@ impl ServerHandler for Mcp {
         req: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if req.name == "search_code" {
+            if !self.config.current().search.is_enabled() {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown tool {}", req.name),
+                    None,
+                ));
+            }
+            // The bearer middleware ran first; no TokenCtx means the service was mounted wrong.
+            let token = ctx
+                .extensions
+                .get::<Parts>()
+                .and_then(|parts| parts.extensions.get::<TokenCtx>())
+                .ok_or_else(|| ErrorData::internal_error("no authenticated caller", None))?;
+            let args = Value::Object(req.arguments.unwrap_or_default());
+            let res = match serde_json::from_value::<SearchRequest>(args) {
+                Ok(r) => crate::search::run(&self.config, &self.cache, token, r).await,
+                Err(e) => Err(ErrorBody::new(ErrorCode::InvalidArgument, e.to_string())),
+            };
+            return Ok(search_tool_result(res).into());
+        }
         let Some(p) = Primitive::ALL.into_iter().find(|p| p.name() == req.name) else {
             return Err(ErrorData::invalid_params(
                 format!("unknown tool {}", req.name),

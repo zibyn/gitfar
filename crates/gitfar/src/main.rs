@@ -49,6 +49,51 @@ enum Cmd {
     Blame(BlameArgs),
     /// Show the token id and scope the server sees.
     Whoami,
+    /// Cross-repository search over indexed repositories.
+    Search(SearchArgs),
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    /// Text to search for.
+    query: String,
+    /// Search mode; omitted lets the server use its current default.
+    #[arg(long, value_parser = mode_values())]
+    mode: Option<String>,
+    /// Restrict to a specific repository URL; repeatable.
+    #[arg(long = "repo")]
+    repo: Vec<String>,
+    /// Restrict to a language.
+    #[arg(long)]
+    lang: Option<String>,
+    /// Restrict to paths under this repository-relative prefix.
+    #[arg(long)]
+    path_prefix: Option<String>,
+    /// Return at most this many segments.
+    #[arg(long)]
+    k: Option<u32>,
+    /// Rank implementation or test code first.
+    #[arg(long, value_parser = ["implementation", "tests"])]
+    prefer: Option<String>,
+}
+
+/// Mode values advertised by this build's shared `SearchMode::ALL`.
+fn mode_values() -> clap::builder::PossibleValuesParser {
+    clap::builder::PossibleValuesParser::new(SearchMode::ALL.iter().map(|m| m.name()))
+}
+
+impl From<SearchArgs> for SearchRequest {
+    fn from(a: SearchArgs) -> Self {
+        SearchRequest {
+            query: a.query,
+            mode: enum_arg(a.mode),
+            repos: (!a.repo.is_empty()).then_some(a.repo),
+            lang: a.lang,
+            path_prefix: a.path_prefix,
+            k: a.k,
+            prefer: enum_arg(a.prefer),
+        }
+    }
 }
 
 #[derive(Args)]
@@ -285,7 +330,7 @@ fn request(cmd: Cmd) -> (Primitive, Value) {
                 end_line: a.end_line.unwrap(),
             }
         ),
-        Cmd::Whoami => unreachable!("handled before"),
+        Cmd::Whoami | Cmd::Search(_) => unreachable!("handled before"),
     }
 }
 
@@ -388,43 +433,149 @@ fn run(cli: Cli) -> Result<u8, Fail> {
         .timeout(None)
         .build()
         .map_err(|e| Fail::new("network", e, 6))?;
-    let auth = |r: reqwest::blocking::RequestBuilder| match &token {
-        Some(t) => r.bearer_auth(t),
-        None => r,
-    };
 
-    if let Cmd::Whoami = cli.cmd {
-        let v = send(auth(http.get(format!("{base}/v1/whoami"))), cli.json)?;
-        if !cli.json {
-            let scope = match v["scope"].as_array() {
-                None => "global".to_owned(),
-                Some(s) => s
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
+    match cli.cmd {
+        Cmd::Whoami => {
+            let req = http.get(format!("{base}/v1/whoami"));
+            let req = match &token {
+                Some(t) => req.bearer_auth(t),
+                None => req,
             };
-            println!(
-                "token_id: {}\nscope: {scope}",
-                v["token_id"].as_str().unwrap_or_default()
-            );
+            let v = send(req, cli.json)?;
+            if !cli.json {
+                let scope = match v["scope"].as_array() {
+                    None => "global".to_owned(),
+                    Some(s) => s
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                };
+                println!(
+                    "token_id: {}\nscope: {scope}",
+                    v["token_id"].as_str().unwrap_or_default()
+                );
+            }
+            Ok(0)
         }
-        return Ok(0);
+        Cmd::Search(a) => {
+            let req: SearchRequest = a.into();
+            let endpoint = format!("{base}/v2/search_code");
+            let body = serde_json::to_value(&req).expect("request serializes");
+            let v = post_json(
+                &http,
+                token.as_deref(),
+                &endpoint,
+                &body,
+                cli.wait,
+                cli.json,
+            )?;
+            let resp: SearchResponse = serde_json::from_value(v)
+                .map_err(|e| Fail::new("network", format!("bad response: {e}"), 6))?;
+            if !cli.json {
+                print_search(&resp);
+            }
+            Ok(u8::from(
+                resp.hits.is_empty() && resp.diagnostics.coverage == SearchCoverage::Ready,
+            ))
+        }
+        cmd => {
+            let (prim, body) = request(cmd);
+            let endpoint = format!("{base}/v1/{}", prim.name());
+            let v = post_json(
+                &http,
+                token.as_deref(),
+                &endpoint,
+                &body,
+                cli.wait,
+                cli.json,
+            )?;
+            let resp: Response<NoMeta> = serde_json::from_value(v.clone())
+                .map_err(|e| Fail::new("network", format!("bad response: {e}"), 6))?;
+            if !cli.json {
+                print!("{}", resp.text);
+                if !resp.text.is_empty() && !resp.text.ends_with('\n') {
+                    println!();
+                }
+                match &resp.next {
+                    Some(next) if resp.truncated => {
+                        eprintln!(
+                            "[resolved_commit={} truncated=true next={next}]",
+                            resp.resolved_commit
+                        )
+                    }
+                    _ => eprintln!("[resolved_commit={}]", resp.resolved_commit),
+                }
+            }
+            // grep: no match (empty, complete result) exits 1 like grep(1).
+            Ok(u8::from(
+                prim == Primitive::Grep && resp.text.is_empty() && !resp.truncated,
+            ))
+        }
     }
+}
 
-    let (prim, body) = request(cli.cmd);
-    let endpoint = format!("{base}/v1/{}", prim.name());
-    let deadline = Instant::now() + Duration::from_secs(cli.wait);
+fn enum_name<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn print_search(resp: &SearchResponse) {
+    for hit in &resp.hits {
+        println!(
+            "{} {}:{}-{} {}",
+            hit.repo, hit.path, hit.start_line, hit.end_line, hit.resolved_commit
+        );
+        print!("{}", hit.snippet);
+        if !hit.snippet.ends_with('\n') {
+            println!();
+        }
+    }
+    let warnings = if resp.diagnostics.warnings.is_empty() {
+        "none".to_owned()
+    } else {
+        resp.diagnostics
+            .warnings
+            .iter()
+            .map(enum_name)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let coverage = enum_name(&resp.diagnostics.coverage);
+    eprintln!(
+        "[route={} coverage={coverage} warnings={warnings}]",
+        resp.diagnostics.route.name(),
+    );
+    if resp.hits.is_empty() && resp.diagnostics.coverage != SearchCoverage::Ready {
+        eprintln!("note: coverage is {coverage}; zero hits do not prove the code is absent");
+    }
+}
+
+/// POST JSON with the shared `repo_warming` retry loop.
+fn post_json(
+    http: &reqwest::blocking::Client,
+    token: Option<&str>,
+    endpoint: &str,
+    body: &Value,
+    wait: u64,
+    json: bool,
+) -> Result<Value, Fail> {
+    let deadline = Instant::now() + Duration::from_secs(wait);
     // The last `repo_warming`, once retrying.
     let mut warming: Option<SendError> = None;
-    let v = loop {
-        let mut req = auth(http.post(&endpoint).json(&body));
+    loop {
+        let mut req = http.post(endpoint).json(body);
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
         if warming.is_some() {
             // A retry must not run past --wait either; the last one, sent at the deadline, gets 1 s.
             let left = deadline.saturating_duration_since(Instant::now());
             req = req.timeout(left.max(Duration::from_secs(1)));
         }
-        match send(req, cli.json) {
+        match send(req, json) {
             Err(SendError::TimedOut) if warming.is_some() => {
                 return Err(warming.expect("checked").into())
             }
@@ -446,30 +597,9 @@ fn run(cli: Cli) -> Result<u8, Fail> {
                 }
                 warming = Some(w);
             }
-            other => break other?,
-        }
-    };
-    let resp: Response<NoMeta> = serde_json::from_value(v.clone())
-        .map_err(|e| Fail::new("network", format!("bad response: {e}"), 6))?;
-    if !cli.json {
-        print!("{}", resp.text);
-        if !resp.text.is_empty() && !resp.text.ends_with('\n') {
-            println!();
-        }
-        match &resp.next {
-            Some(next) if resp.truncated => {
-                eprintln!(
-                    "[resolved_commit={} truncated=true next={next}]",
-                    resp.resolved_commit
-                )
-            }
-            _ => eprintln!("[resolved_commit={}]", resp.resolved_commit),
+            other => return other.map_err(Fail::from),
         }
     }
-    // grep: no match (empty, complete result) exits 1 like grep(1).
-    Ok(u8::from(
-        prim == Primitive::Grep && resp.text.is_empty() && !resp.truncated,
-    ))
 }
 
 use SendError::Warming;
