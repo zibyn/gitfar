@@ -55,17 +55,76 @@ pub struct RepoCache {
     upstream: UpstreamLimits,
 }
 
-/// Per-repo refresh state; in memory only, so after a restart the first request fetches.
+/// The repository access basis of one request: the credential picked by config `authorize` (or
+/// anonymous). Verification is tracked per access method, so credential rotation, removal or a
+/// longest-prefix change never inherits an older method's success. Never logged, and deliberately
+/// has no `Debug` that could expose the token.
+#[derive(Clone)]
+struct Access(Option<Credential>);
+
+impl Access {
+    fn of(cred: Option<&Credential>) -> Access {
+        Access(cred.cloned())
+    }
+}
+
+impl PartialEq for Access {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.prefix == b.prefix && a.token == b.token,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Access {}
+
+/// Local readability of a repo under the request's current access method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    /// A clone or fetch succeeded under this access method; the cached commit may be served.
+    Ready,
+    /// Not yet verified under this access method (never, after restart, or access changed).
+    Pending,
+    /// The current access method failed authentication; reads are refused until a refresh succeeds.
+    Invalid,
+}
+
+/// Per-repo refresh state; in memory only, so after a restart the first request verifies.
 #[derive(Default)]
 struct Freshness {
-    /// Last fetch (or clone) that finished, successfully or not: the branch TTL counts from here.
+    /// One record per access method seen since the repo was last cloned.
+    attempts: Vec<(Access, Attempt)>,
+}
+
+impl Freshness {
+    fn entry(&mut self, access: &Access) -> &mut Attempt {
+        if let Some(i) = self.attempts.iter().position(|(a, _)| a == access) {
+            return &mut self.attempts[i].1;
+        }
+        self.attempts.push((access.clone(), Attempt::default()));
+        &mut self.attempts.last_mut().unwrap().1
+    }
+
+    fn get(&self, access: &Access) -> Option<&Attempt> {
+        self.attempts
+            .iter()
+            .find(|(a, _)| a == access)
+            .map(|(_, a)| a)
+    }
+}
+
+#[derive(Default)]
+struct Attempt {
+    /// Last fetch (or clone) that finished under this access: the branch TTL counts from here.
     checked: Option<Instant>,
-    /// Last successful fetch (or clone).
+    /// Last successful fetch (or clone) under this access.
     fetched: Option<Instant>,
-    /// The singleflight fetch in progress: when it started, and a flag flipped when it ends.
+    /// The singleflight fetch in progress for this access: started, and a flag flipped when done.
     running: Option<(Instant, watch::Receiver<bool>)>,
-    /// 凭证失效: the last fetch failed authentication.
-    cred_invalid: bool,
+    /// 凭证失效: the last fetch under this access failed authentication.
+    invalid: bool,
 }
 
 #[derive(Default)]
@@ -224,8 +283,9 @@ impl RepoCache {
 
     /// Returns the cached repo's path, cloning it first if needed and waiting up to `wait`
     /// (`warm_wait`). Times out with `repo_warming` + progress; the clone carries on regardless.
-    /// A cached repo past its branch TTL is fetched first (see [`RepoCache::refresh`]); a repo
-    /// marked 凭证失效 answers `upstream_unavailable`.
+    /// A cached repo is fetched first when its branch TTL is due or the current access method
+    /// has not been verified (see [`RepoCache::refresh`]); a repo whose credential failed
+    /// authentication, or that cannot be verified, answers `upstream_unavailable`.
     pub async fn ensure(
         self: &Arc<Self>,
         url: &str,
@@ -246,14 +306,35 @@ impl RepoCache {
             }
         }
         self.refresh(url, cred).await;
-        if self.fresh_state(url, |f| f.cred_invalid) {
-            return Err(ErrorBody::new(
+        match self.readiness(url, cred) {
+            Readiness::Ready => {
+                touch(&path.join(TOUCH_FILE));
+                Ok(path)
+            }
+            Readiness::Invalid => Err(ErrorBody::new(
                 ErrorCode::UpstreamUnavailable,
                 format!("upstream rejected the credential for {url}"),
-            ));
+            )),
+            Readiness::Pending => Err(ErrorBody::new(
+                ErrorCode::UpstreamUnavailable,
+                format!("could not verify access to {url}"),
+            )),
         }
-        touch(&path.join(TOUCH_FILE));
-        Ok(path)
+    }
+
+    /// Whether `url` can be served to a request using `cred` (the credential chosen from that
+    /// request's config snapshot), judged only from local state. It never touches the network,
+    /// and does not replace config authorization (`authorize` still runs before the cache).
+    pub fn readiness(&self, url: &str, cred: Option<&Credential>) -> Readiness {
+        if !self.path(url).exists() {
+            return Readiness::Pending;
+        }
+        let access = Access::of(cred);
+        self.fresh_state(url, |f| match f.get(&access) {
+            Some(a) if a.invalid => Readiness::Invalid,
+            Some(a) if a.fetched.is_some() => Readiness::Ready,
+            _ => Readiness::Pending,
+        })
     }
 
     /// [`RepoCache::ensure`], then the repo's shared lock, held by the caller while it reads.
@@ -280,15 +361,20 @@ impl RepoCache {
     /// Concurrent callers share one fetch. Also drives background refresh of the 预热列表.
     pub async fn refresh(self: &Arc<Self>, url: &str, cred: Option<&Credential>) {
         let ttl = self.branch_ttl();
-        self.fetch_if(url, cred, |f| f.checked.is_none_or(|t| t.elapsed() >= ttl))
-            .await;
+        let access = Access::of(cred);
+        self.fetch_if(url, cred, access, |a| {
+            a.invalid || a.checked.is_none_or(|t| t.elapsed() >= ttl)
+        })
+        .await;
     }
 
     /// For a rev that did not resolve: fetches (as [`RepoCache::refresh`]) unless the last
-    /// successful fetch is under 60 s old. The caller then retries the resolution once.
+    /// successful fetch under this access method is under 60 s old. The caller then retries
+    /// the resolution once.
     pub async fn refetch_for_unknown_rev(self: &Arc<Self>, url: &str, cred: Option<&Credential>) {
-        self.fetch_if(url, cred, |f| {
-            f.fetched.is_none_or(|t| t.elapsed() >= REV_REFETCH_AFTER)
+        let access = Access::of(cred);
+        self.fetch_if(url, cred, access, |a| {
+            a.invalid || a.fetched.is_none_or(|t| t.elapsed() >= REV_REFETCH_AFTER)
         })
         .await;
     }
@@ -306,23 +392,26 @@ impl RepoCache {
         self: &Arc<Self>,
         url: &str,
         cred: Option<&Credential>,
-        due: impl FnOnce(&Freshness) -> bool,
+        access: Access,
+        due: impl FnOnce(&Attempt) -> bool,
     ) {
         if !self.path(url).exists() {
             return;
         }
         let cooling = self.upstream.cooling(host(url), Instant::now());
         let running = self.fresh_state(url, |f| {
-            if f.running.is_none() && !cooling && due(f) {
+            let a = f.entry(&access);
+            if a.running.is_none() && !cooling && due(a) {
                 let (tx, rx) = watch::channel(false);
-                f.running = Some((Instant::now(), rx));
-                let (this, url, cred) = (self.clone(), url.to_owned(), cred.cloned());
+                a.running = Some((Instant::now(), rx));
+                let (this, url, cred, access) =
+                    (self.clone(), url.to_owned(), cred.cloned(), access.clone());
                 tokio::spawn(async move {
-                    this.fetch(&url, cred.as_ref()).await;
+                    this.fetch(&url, cred.as_ref(), access).await;
                     tx.send_replace(true);
                 });
             }
-            f.running.clone()
+            a.running.clone()
         });
         if let Some((started, mut done)) = running {
             let deadline = started + self.fetch_timeout();
@@ -330,7 +419,7 @@ impl RepoCache {
         }
     }
 
-    async fn fetch(self: &Arc<Self>, url: &str, cred: Option<&Credential>) {
+    async fn fetch(self: &Arc<Self>, url: &str, cred: Option<&Credential>, access: Access) {
         let path = self.path(url);
         let lock = self.lock(url);
         let res = {
@@ -339,7 +428,8 @@ impl RepoCache {
             // The host may have started cooling while we waited. Skipped, not failed: the first
             // request after the cooldown fetches as usual.
             if self.upstream.cooling(host(url), Instant::now()) {
-                return self.fresh_state(url, |f| f.running = None);
+                self.fresh_state(url, |f| f.entry(&access).running = None);
+                return;
             }
             let remote = self.git.remote(url);
             let mut fetch = self.git.command(cred);
@@ -406,14 +496,15 @@ impl RepoCache {
             Err(e) => tracing::warn!(url, error = %e, auth_failed, "fetch failed"),
         }
         self.fresh_state(url, |f| {
+            let a = f.entry(&access);
             let now = Instant::now();
-            f.checked = Some(now);
-            f.running = None;
+            a.checked = Some(now);
+            a.running = None;
             if res.is_ok() {
-                f.fetched = Some(now);
-                f.cred_invalid = false;
+                a.fetched = Some(now);
+                a.invalid = false;
             } else if auth_failed {
-                f.cred_invalid = true;
+                a.invalid = true;
             }
         });
     }
@@ -535,14 +626,15 @@ impl RepoCache {
                     }
                 };
                 if res.is_ok() {
-                    // A fresh clone counts as a successful fetch.
+                    // A fresh clone counts as a successful fetch for the access it used, and
+                    // discards any verification from before the re-clone.
                     let now = Instant::now();
+                    let access = Access::of(job.cred.as_ref());
                     this.fresh_state(&job.url, |f| {
-                        *f = Freshness {
-                            checked: Some(now),
-                            fetched: Some(now),
-                            ..Freshness::default()
-                        }
+                        *f = Freshness::default();
+                        let a = f.entry(&access);
+                        a.checked = Some(now);
+                        a.fetched = Some(now);
                     });
                 }
                 {
@@ -803,6 +895,7 @@ impl RepoCache {
         if let Err(e) = res {
             tracing::warn!(url, error = %e, "removing repo failed");
         }
+        self.fresh.lock().unwrap().remove(url);
         drop(w);
         let mut locks = self.locks.lock().unwrap();
         // Only the map and `lock` hold it; anyone else (even still waiting) keeps it shared.
