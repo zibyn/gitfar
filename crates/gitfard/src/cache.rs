@@ -3,9 +3,9 @@
 //! Layout under `cache_dir`: `lock` (single-process file lock), `tmp/<n>` (clones in progress,
 //! wiped at startup), `repos/<规范 URL>.git` (finished full bare clones, each with a `gitfar-access`
 //! touch file whose mtime is the last access, and a `gitfar-gc` file whose mtime is the last full gc),
-//! and the separate persistent search index tree (`search` link -> `search.generations/*`, plus
-//! `search.manifest.json`), whose active, building and retained rollback bytes all count toward
-//! `disk_budget` and `disk_used_bytes`.
+//! and the separate persistent search index tree (`search` link -> `search.generations/*`), whose
+//! active, building and retained rollback bytes all count toward `disk_budget` and
+//! `disk_used_bytes`.
 //!
 //! The cache reads its config live (SIGHUP applies) and enforces `disk_budget` (LRU 淘汰), `disk_min_free`
 //! (`cache_full`) and runs the daily maintenance window from [`RepoCache::tick`].

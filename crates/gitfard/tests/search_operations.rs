@@ -178,6 +178,50 @@ fn copy_dir(src: &Path, dst: &Path) {
     }
 }
 
+/// Every directory entry under `search.generations/`, including builds and incomplete dirs.
+fn generation_entries(cache_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(cache_dir.join("search.generations"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Complete `gen-*` directories, ordered by generation number.
+fn complete_generations(cache_dir: &Path) -> Vec<String> {
+    let mut names: Vec<(u64, String)> = std::fs::read_dir(cache_dir.join("search.generations"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let n: u64 = name.strip_prefix("gen-")?.parse().ok()?;
+            (e.path().join("meta.json").is_file()).then_some((n, name))
+        })
+        .collect();
+    names.sort_by_key(|(n, _)| *n);
+    names.into_iter().map(|(_, name)| name).collect()
+}
+
+fn link_generation(cache_dir: &Path) -> String {
+    std::fs::read_link(cache_dir.join("search"))
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn assert_no_manifest(cache_dir: &Path) {
+    assert!(
+        !cache_dir.join("search.manifest.json").exists(),
+        "index generations must be derived from the search link and directories, not a manifest"
+    );
+}
+
 #[tokio::test]
 async fn restart_recovery_picks_highest_generation_numerically() {
     let repos: Vec<support::RepoSpec<'_>> =
@@ -190,16 +234,20 @@ async fn restart_recovery_picks_highest_generation_numerically() {
         .expect("active generation")
         .to_owned();
 
-    // Both the active symlink and the manifest are unusable after an unclean stop, leaving only
-    // the complete generation directories; gen-10 is newer than gen-9 but sorts before it as text.
+    // After an unclean stop the active symlink is gone, leaving complete generation directories
+    // plus an incomplete generation and a crashed build; gen-10 is newer than gen-9 but sorts
+    // before it as text. Recovery picks gen-10, repairs the link, retains gen-9 as rollback and
+    // removes every other directory.
     let fx = fx
         .reopen_cache_after(|cache_dir| {
             let gens = cache_dir.join("search.generations");
             let source = gens.join(&active);
             copy_dir(&source, &gens.join("gen-9"));
             copy_dir(&source, &gens.join("gen-10"));
+            std::fs::create_dir_all(gens.join("gen-8")).unwrap();
+            std::fs::create_dir_all(gens.join("build-11")).unwrap();
             std::fs::remove_file(cache_dir.join("search")).unwrap();
-            std::fs::remove_file(cache_dir.join("search.manifest.json")).unwrap();
+            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
         })
         .await;
 
@@ -208,6 +256,14 @@ async fn restart_recovery_picks_highest_generation_numerically() {
         status["generation"], "gen-10",
         "recovery must pick the highest numeric generation: {status}"
     );
+    assert_eq!(status["rollback_available"], true, "{status}");
+    assert_eq!(link_generation(&fx.cache_dir), "gen-10");
+    assert_eq!(
+        generation_entries(&fx.cache_dir),
+        vec!["gen-10", "gen-9"],
+        "recovery must keep only the active generation and the highest other complete one"
+    );
+    assert_no_manifest(&fx.cache_dir);
     fx.cache.refresh(ALPHA, None).await;
     fx.cache.schedule_search_reconcile();
     fx.cache.search_index().wait_idle().await;
@@ -219,6 +275,104 @@ async fn restart_recovery_picks_highest_generation_numerically() {
         .await;
     assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
     assert_eq!(r["hits"][0]["repo"], ALPHA, "{r}");
+
+    // An invalid symlink is also repaired to the highest complete generation, retaining gen-9.
+    let fx = fx
+        .reopen_cache_after(|cache_dir| {
+            let link = cache_dir.join("search");
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink("search.generations/gen-404", &link).unwrap();
+            std::fs::create_dir_all(cache_dir.join("search.generations/build-12")).unwrap();
+            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
+        })
+        .await;
+    let status = search_status(&fx).await;
+    assert_eq!(status["generation"], "gen-10", "{status}");
+    assert_eq!(status["rollback_available"], true, "{status}");
+    assert_eq!(link_generation(&fx.cache_dir), "gen-10");
+    assert_eq!(generation_entries(&fx.cache_dir), vec!["gen-10", "gen-9"]);
+    assert_no_manifest(&fx.cache_dir);
+}
+
+#[tokio::test]
+async fn recover_uses_valid_link_and_retains_highest_other_generation() {
+    let repos: Vec<support::RepoSpec<'_>> =
+        vec![(ALPHA, &[("src/a.rs", b"const A: &str = \"ALPHA_WORD\";\n")])];
+    let spec = ConfigSpec::new(&["example.com/acme"], &[ALPHA]).search_repos(Some(&[ALPHA]));
+    let fx = Fixture::new(&repos, spec);
+    fx.warm(GOOD_TOKEN, ALPHA).await;
+    let active = link_generation(&fx.cache_dir);
+
+    // The link points at the older generation while newer complete directories and a crashed
+    // build linger. The link is authoritative, and the highest other complete dir is retained.
+    let fx = fx
+        .reopen_cache_after(|cache_dir| {
+            let gens = cache_dir.join("search.generations");
+            let source = gens.join(&active);
+            copy_dir(&source, &gens.join("gen-4"));
+            copy_dir(&source, &gens.join("gen-5"));
+            std::fs::create_dir_all(gens.join("build-6")).unwrap();
+            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
+        })
+        .await;
+
+    let status = search_status(&fx).await;
+    assert_eq!(status["generation"], active.as_str(), "{status}");
+    assert_eq!(status["rollback_available"], true, "{status}");
+    assert_eq!(link_generation(&fx.cache_dir), active);
+    assert_eq!(
+        generation_entries(&fx.cache_dir),
+        vec![active.as_str(), "gen-5"]
+    );
+    assert_no_manifest(&fx.cache_dir);
+    fx.cache.refresh(ALPHA, None).await;
+    fx.cache.schedule_search_reconcile();
+    fx.cache.search_index().wait_idle().await;
+    let r = fx
+        .search_ok(
+            GOOD_TOKEN,
+            serde_json::json!({"mode": "token", "query": "ALPHA_WORD"}),
+        )
+        .await;
+    assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
+}
+
+#[tokio::test]
+async fn recover_cleans_remnants_without_complete_generation() {
+    let repos: Vec<support::RepoSpec<'_>> =
+        vec![(ALPHA, &[("src/a.rs", b"const A: &str = \"ALPHA_WORD\";\n")])];
+    let spec = ConfigSpec::new(&["example.com/acme"], &[ALPHA]).search_repos(Some(&[ALPHA]));
+    let fx = Fixture::new(&repos, spec);
+    fx.warm(GOOD_TOKEN, ALPHA).await;
+    let active = link_generation(&fx.cache_dir);
+
+    let fx = fx
+        .reopen_cache_after(|cache_dir| {
+            let gens = cache_dir.join("search.generations");
+            std::fs::remove_dir_all(gens.join(&active)).unwrap();
+            std::fs::create_dir_all(gens.join("gen-2")).unwrap();
+            std::fs::write(gens.join("gen-2/incomplete"), b"partial").unwrap();
+            std::fs::create_dir_all(gens.join("build-3")).unwrap();
+            let link = cache_dir.join("search");
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink("search.generations/gen-404", &link).unwrap();
+            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
+        })
+        .await;
+
+    let status = search_status(&fx).await;
+    assert_eq!(status["generation"], serde_json::Value::Null, "{status}");
+    assert_eq!(status["rollback_available"], false, "{status}");
+    assert_eq!(status["index_bytes"]["total"], 0, "{status}");
+    assert!(
+        std::fs::symlink_metadata(fx.cache_dir.join("search")).is_err(),
+        "broken link must be removed when no complete generation exists"
+    );
+    assert!(
+        !fx.cache_dir.join("search.generations").exists(),
+        "incomplete generations and builds must be removed"
+    );
+    assert_no_manifest(&fx.cache_dir);
 }
 
 fn metric(text: &str, series: &str) -> Option<f64> {
@@ -551,6 +705,8 @@ async fn rollback_obeys_current_scope() {
         .as_str()
         .unwrap()
         .to_owned();
+    let first_generation = link_generation(&fx.cache_dir);
+    assert_no_manifest(&fx.cache_dir);
 
     // An old-rule marker on one enabled repo forces a whole-index rebuild into a new generation,
     // retaining the first generation as the rollback directory.
@@ -568,16 +724,23 @@ async fn rollback_obeys_current_scope() {
     fx.cache.schedule_search_reconcile();
     fx.cache.search_index().wait_idle().await;
 
-    let manifest: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(fx.cache_dir.join("search.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    let previous_generation = manifest["previous"]
-        .as_str()
-        .expect("previous generation retained")
-        .to_owned();
-    let current_generation = manifest["current"].as_str().unwrap().to_owned();
-    assert_ne!(previous_generation, current_generation);
+    let rebuilt = search_status(&fx).await;
+    assert_eq!(rebuilt["rollback_available"], true, "{rebuilt}");
+    let current_generation = link_generation(&fx.cache_dir);
+    assert_ne!(current_generation, first_generation);
+    let generations = complete_generations(&fx.cache_dir);
+    assert_eq!(
+        generations,
+        vec![first_generation.clone(), current_generation.clone()],
+        "switch must retain exactly the active generation and the previous one"
+    );
+    assert_eq!(generation_entries(&fx.cache_dir), generations);
+    let previous_generation = generations
+        .into_iter()
+        .find(|g| g != &current_generation)
+        .expect("previous generation retained");
+    assert_eq!(previous_generation, first_generation);
+    assert_no_manifest(&fx.cache_dir);
 
     // Tighten the current inventory and token scope, then roll back to the retained directory
     // by pointing the active link at it while the instance is stopped.
@@ -589,12 +752,14 @@ async fn rollback_obeys_current_scope() {
             support::TokenSpec::new("keep-only", SCOPED_TOKEN, Some(&[KEEP])),
         ]);
     fx.reload(spec);
+    let original_active = current_generation.clone();
     let fx = fx
         .reopen_cache_after(|cache_dir| {
             let link = cache_dir.join("search");
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(format!("search.generations/{previous_generation}"), &link)
                 .unwrap();
+            let _ = std::fs::remove_file(cache_dir.join("search.manifest.json"));
         })
         .await;
 
@@ -610,6 +775,14 @@ async fn rollback_obeys_current_scope() {
     assert_eq!(status["state"], "ready", "{status}");
     assert_eq!(status["generation"], previous_generation, "{status}");
     assert_eq!(status["rollback_available"], true, "{status}");
+    assert_eq!(link_generation(&fx.cache_dir), previous_generation);
+    let rolled_generations = complete_generations(&fx.cache_dir);
+    assert_eq!(
+        rolled_generations,
+        vec![previous_generation.clone(), original_active.clone()],
+        "manual link rollback must keep the original active generation as the new rollback"
+    );
+    assert_no_manifest(&fx.cache_dir);
 
     // The rolled-back directory still serves current-rule content whose authorization holds.
     let keep = fx
@@ -1039,11 +1212,8 @@ async fn failed_rebuild_keeps_old_directory_and_serves_old_snapshot() {
     let fx = fx
         .reopen_cache_after(|cache_dir| poison_rules(cache_dir, ALPHA, "words-old"))
         .await;
-    let manifest_before: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(fx.cache_dir.join("search.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    let generation_before = manifest_before["current"].as_str().unwrap().to_owned();
+    let generation_before = link_generation(&fx.cache_dir);
+    assert_no_manifest(&fx.cache_dir);
 
     fx.cache.refresh(BETA, None).await;
     fx.cache.search_index().wait_idle().await;
@@ -1052,16 +1222,21 @@ async fn failed_rebuild_keeps_old_directory_and_serves_old_snapshot() {
     fx.cache.search_index().wait_idle().await;
 
     // The failure left the active directory and snapshot untouched.
-    let manifest_after: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(fx.cache_dir.join("search.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(manifest_after["current"], generation_before);
-    assert!(manifest_after["previous"].is_null(), "{manifest_after}");
+    assert_eq!(link_generation(&fx.cache_dir), generation_before);
+    assert_eq!(
+        complete_generations(&fx.cache_dir),
+        vec![generation_before.clone()]
+    );
+    assert_eq!(
+        generation_entries(&fx.cache_dir),
+        vec![generation_before.clone()],
+        "a failed rebuild must leave no build directory behind"
+    );
     let status = search_status(&fx).await;
     assert_eq!(status["generation"], generation_before, "{status}");
     assert_eq!(status["rollback_available"], false, "{status}");
     assert_eq!(status["state"], "lagging", "{status}");
+    assert_no_manifest(&fx.cache_dir);
 
     let old = fx
         .search_ok(
@@ -1095,6 +1270,18 @@ async fn failed_rebuild_keeps_old_directory_and_serves_old_snapshot() {
     let status = search_status(&fx).await;
     assert_eq!(status["state"], "ready", "{status}");
     assert_eq!(status["rollback_available"], true, "{status}");
+    let new_generation = link_generation(&fx.cache_dir);
+    assert_ne!(new_generation, generation_before);
+    assert_eq!(
+        complete_generations(&fx.cache_dir),
+        vec![generation_before.clone(), new_generation]
+    );
+    assert_eq!(
+        generation_entries(&fx.cache_dir).len(),
+        2,
+        "no build directory may remain after a successful switch"
+    );
+    assert_no_manifest(&fx.cache_dir);
     let new = fx
         .search_ok(
             GOOD_TOKEN,
@@ -1139,6 +1326,7 @@ async fn retained_rollback_and_building_bytes_count_toward_budget() {
     fx.cache.search_index().wait_idle().await;
 
     let status = search_status(&fx).await;
+    assert_no_manifest(&fx.cache_dir);
     let active = status["index_bytes"]["active"].as_u64().unwrap();
     let rollback = status["index_bytes"]["rollback"].as_u64().unwrap();
     let total = status["index_bytes"]["total"].as_u64().unwrap();
@@ -1180,6 +1368,60 @@ async fn retained_rollback_and_building_bytes_count_toward_budget() {
         !fx.cache.path(BETA).exists(),
         "rollback generation bytes must count toward disk_budget"
     );
+}
+
+#[tokio::test]
+async fn index_usage_and_rollback_derive_from_link_and_directories() {
+    let repos: Vec<support::RepoSpec<'_>> = vec![
+        (ALPHA, &[("src/a.rs", b"const A: &str = \"ALPHA_WORD\";\n")]),
+        (BETA, &[("src/b.rs", b"const B: &str = \"BETA_WORD\";\n")]),
+    ];
+    let spec = ConfigSpec::new(&["example.com/acme"], &[ALPHA]).search_repos(Some(&[ALPHA, BETA]));
+    let fx = Fixture::new(&repos, spec);
+    fx.warm(GOOD_TOKEN, ALPHA).await;
+    fx.warm(GOOD_TOKEN, BETA).await;
+
+    let fx = fx
+        .reopen_cache_after(|cache_dir| poison_rules(cache_dir, ALPHA, "words-old"))
+        .await;
+    tokio::join!(fx.cache.refresh(ALPHA, None), fx.cache.refresh(BETA, None));
+    fx.cache.schedule_search_reconcile();
+    fx.cache.search_index().wait_idle().await;
+
+    // Drop any legacy manifest so only the active link and generation directories remain; status
+    // and rollback availability must still come from the filesystem.
+    let _ = std::fs::remove_file(fx.cache_dir.join("search.manifest.json"));
+    let current = link_generation(&fx.cache_dir);
+    let filesystem_generations = complete_generations(&fx.cache_dir);
+    assert_eq!(filesystem_generations.len(), 2);
+    let rollback = filesystem_generations
+        .iter()
+        .find(|g| *g != &current)
+        .expect("retained rollback generation")
+        .clone();
+    let active_size = dir_size(&fx.cache_dir.join("search.generations").join(&current));
+    let rollback_size = dir_size(&fx.cache_dir.join("search.generations").join(&rollback));
+
+    let status = search_status(&fx).await;
+    assert_eq!(status["generation"], current.as_str(), "{status}");
+    assert_eq!(status["rollback_available"], true, "{status}");
+    assert_eq!(status["index_bytes"]["active"], active_size, "{status}");
+    assert_eq!(status["index_bytes"]["rollback"], rollback_size, "{status}");
+    assert_eq!(
+        status["index_bytes"]["building"], 0,
+        "no build directory exists after a completed switch: {status}"
+    );
+    assert_eq!(
+        status["index_bytes"]["total"],
+        active_size + rollback_size,
+        "{status}"
+    );
+    assert_eq!(
+        status["index_bytes"]["total"],
+        index_bytes(&fx.cache_dir),
+        "{status}"
+    );
+    assert_no_manifest(&fx.cache_dir);
 }
 
 #[test]
@@ -1603,6 +1845,7 @@ fn operations_drill_restart_low_disk_and_rollback() {
     });
     assert_eq!(status["rollback_available"], false, "{status}");
     let generation_initial = status["generation"].as_str().unwrap().to_owned();
+    assert_no_manifest(&cache_dir);
     observe(&svc, &mut peak_used, &mut peak_index, &mut peak_building);
 
     // Actual HTTP search / read-back / grep before any operations.
@@ -1722,11 +1965,11 @@ fn operations_drill_restart_low_disk_and_rollback() {
             >= 1.0
     );
     let new_generation = rebuilt["generation"].as_str().unwrap().to_owned();
-    let manifest: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(cache_dir.join("search.manifest.json")).unwrap(),
-    )
-    .unwrap();
-    let previous_generation = manifest["previous"].as_str().unwrap().to_owned();
+    assert_no_manifest(&cache_dir);
+    let previous_generation = complete_generations(&cache_dir)
+        .into_iter()
+        .find(|g| g != &new_generation)
+        .expect("retained rollback generation");
     assert_eq!(previous_generation, generation_initial);
     let (code, r) = svc.json(
         "POST",
@@ -1762,6 +2005,11 @@ fn operations_drill_restart_low_disk_and_rollback() {
     });
     assert_eq!(rolled["rollback_available"], true, "{rolled}");
     assert_ne!(rolled["generation"], new_generation, "{rolled}");
+    assert_eq!(
+        complete_generations(&cache_dir),
+        vec![previous_generation.clone(), new_generation.clone()]
+    );
+    assert_no_manifest(&cache_dir);
     // The retained directory contains beta documents, but current inventory scope hides them.
     let (code, r) = svc.json(
         "POST",
