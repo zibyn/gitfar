@@ -288,8 +288,8 @@ async fn cleanup_disabled(cache: &Arc<RepoCache>) {
     }
 }
 
-/// Runs writer work on the single engine slot, first recovering an unsettled writer by reloading
-/// its reader or reopening the persisted index, and publishes the resulting snapshot on success.
+/// Runs writer work on the single engine slot, first reopening an unsettled writer to check the
+/// persisted marker, and publishes the resulting snapshot on success.
 fn run_engine<T>(
     search: &Search,
     f: impl FnOnce(&mut Engine, &Search) -> Result<T, String>,

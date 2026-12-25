@@ -667,8 +667,10 @@ impl RepoCache {
                     st.running -= 1;
                     this.pump(&mut st);
                 }
-                if res.is_ok() {
+                if res.is_ok() && this.config().search.is_enabled() {
                     this.schedule_search_repo(&job.url);
+                    // Warm callers see the initial publication for the freshly cloned repo.
+                    this.search_index().wait_idle().await;
                 }
                 job.done.send_replace(Some(res));
                 this.evict().await;
