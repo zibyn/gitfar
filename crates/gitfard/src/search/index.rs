@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use gix::ObjectId;
 use tantivy::collector::{DocSetCollector, TopDocs};
-use tantivy::query::{BooleanQuery, Occur, Query, TermQuery, TermSetQuery};
+use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, TermQuery, TermSetQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, TextFieldIndexing,
     TextOptions, Value as _, STRING,
@@ -32,7 +32,12 @@ struct Fields {
     snippet: Field,
     blob_oid: Field,
     symbol: Field,
+    symbol_folded: Field,
+    owner: Field,
+    owner_folded: Field,
+    doc: Field,
     is_test: Field,
+    is_definition: Field,
     commit: Field,
     rules: Field,
     stats: Field,
@@ -58,7 +63,12 @@ impl Fields {
             snippet: f("snippet")?,
             blob_oid: f("blob_oid")?,
             symbol: f("symbol")?,
+            symbol_folded: f("symbol_folded")?,
+            owner: f("owner")?,
+            owner_folded: f("owner_folded")?,
+            doc: f("doc")?,
             is_test: f("is_test")?,
+            is_definition: f("is_definition")?,
             commit: f("commit")?,
             rules: f("rules")?,
             stats: f("stats")?,
@@ -71,29 +81,45 @@ fn stored_text() -> TextOptions {
     TextOptions::default().set_stored()
 }
 
+fn raw_terms() -> TextOptions {
+    TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer("raw")
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+    )
+}
+
+fn exact_terms() -> TextOptions {
+    raw_terms().set_stored()
+}
+
 fn build_schema() -> Schema {
     let mut b = Schema::builder();
     let stored_string = || STRING | tantivy::schema::STORED;
-    let stored_u64 = || NumericOptions::default().set_stored();
+    let stored_u64 = || NumericOptions::default().set_stored().set_fast();
+    let definition_u64 = || {
+        NumericOptions::default()
+            .set_stored()
+            .set_fast()
+            .set_indexed()
+    };
     b.add_text_field("repo", stored_string());
     b.add_text_field("kind", STRING);
     b.add_text_field("path", stored_string());
     b.add_text_field("lang", stored_string());
-    b.add_text_field(
-        "tokens",
-        TextOptions::default().set_indexing_options(
-            TextFieldIndexing::default()
-                .set_tokenizer("raw")
-                .set_index_option(IndexRecordOption::WithFreqsAndPositions),
-        ),
-    );
+    b.add_text_field("tokens", raw_terms());
     b.add_text_field("path_prefixes", STRING);
     b.add_u64_field("start_line", stored_u64());
     b.add_u64_field("end_line", stored_u64());
     b.add_text_field("snippet", stored_text());
     b.add_text_field("blob_oid", stored_string());
-    b.add_text_field("symbol", stored_string());
+    b.add_text_field("symbol", exact_terms());
+    b.add_text_field("symbol_folded", raw_terms());
+    b.add_text_field("owner", exact_terms());
+    b.add_text_field("owner_folded", raw_terms());
+    b.add_text_field("doc", stored_text());
     b.add_u64_field("is_test", stored_u64());
+    b.add_u64_field("is_definition", definition_u64());
     b.add_text_field("commit", stored_string());
     b.add_text_field("rules", stored_string());
     b.add_text_field("stats", stored_text());
@@ -134,10 +160,31 @@ pub struct RepoState {
     pub stats: Stats,
 }
 
+impl RepoState {
+    /// Files whose syntax was partially or wholly unreliable and only lexically covered.
+    pub fn syntax_fallback_files(&self) -> u64 {
+        self.stats.syntax_fallback
+    }
+}
+
+#[derive(Clone)]
+pub struct DefinitionQuery {
+    pub name_exact: String,
+    pub name_folded: String,
+    pub owner_exact: Option<String>,
+    pub owner_folded: Option<String>,
+}
+
+#[derive(Clone)]
+pub enum QueryMatcher {
+    Token { tokens: Vec<String> },
+    Definition(DefinitionQuery),
+}
+
 pub struct QueryInput {
     /// Authorised target repos, used as a mandatory term-set filter.
     pub repos: Vec<String>,
-    pub tokens: Vec<String>,
+    pub matcher: QueryMatcher,
     pub lang: Option<String>,
     pub path_prefix: Option<String>,
     /// `Some(true)` prefers test segments, `Some(false)` implementation segments.
@@ -153,6 +200,8 @@ pub struct HitDoc {
     pub symbol: Option<String>,
     pub snippet: String,
     pub score: f32,
+    /// Exact-case definition match; ordered before case-folded matches.
+    exact: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -165,6 +214,8 @@ pub struct Stats {
     bytes: u64,
     #[serde(default)]
     skipped: BTreeMap<String, u64>,
+    #[serde(default)]
+    syntax_fallback: u64,
 }
 
 impl Stats {
@@ -192,16 +243,22 @@ impl Stats {
         }
     }
 
-    fn add_file(&mut self, bytes: usize, segments: usize) {
+    fn add_file(&mut self, bytes: usize, segments: usize, syntax_fallback: bool) {
         self.files += 1;
         self.bytes += bytes as u64;
         self.segments += segments as u64;
+        if syntax_fallback {
+            self.syntax_fallback += 1;
+        }
     }
 
-    fn remove_file(&mut self, bytes: usize, segments: usize) {
+    fn remove_file(&mut self, bytes: usize, segments: usize, syntax_fallback: bool) {
         self.files = self.files.saturating_sub(1);
         self.bytes = self.bytes.saturating_sub(bytes as u64);
         self.segments = self.segments.saturating_sub(segments as u64);
+        if syntax_fallback {
+            self.syntax_fallback = self.syntax_fallback.saturating_sub(1);
+        }
     }
 
     fn json(&self) -> String {
@@ -231,17 +288,30 @@ struct Planned {
 
 impl Engine {
     pub fn open_or_create(root: &Path) -> Result<Engine, String> {
-        let (index, schema) = if root.join("meta.json").exists() {
+        let (index, f) = if root.join("meta.json").exists() {
             let index = Index::open_in_dir(root).map_err(|e| e.to_string())?;
             let schema = index.schema();
-            (index, schema)
+            match Fields::new(&schema) {
+                Ok(f) => (index, f),
+                Err(_) => {
+                    // Field/rule changes make the persisted schema unusable; never mix old and
+                    // new documents, discard it and let reconciliation rebuild every repo.
+                    drop(index);
+                    recreate_dir(root)?;
+                    let schema = build_schema();
+                    let index =
+                        Index::create_in_dir(root, schema.clone()).map_err(|e| e.to_string())?;
+                    let f = Fields::new(&schema)?;
+                    (index, f)
+                }
+            }
         } else {
             std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
             let schema = build_schema();
             let index = Index::create_in_dir(root, schema.clone()).map_err(|e| e.to_string())?;
-            (index, schema)
+            let f = Fields::new(&schema)?;
+            (index, f)
         };
-        let f = Fields::new(&schema)?;
         let writer = index.writer(WRITER_BYTES).map_err(|e| e.to_string())?;
         let reader = index
             .reader_builder()
@@ -429,6 +499,20 @@ impl Engine {
         doc.add_text(self.f.snippet, &seg.snippet);
         doc.add_text(self.f.blob_oid, &seg.blob_oid);
         doc.add_u64(self.f.is_test, seg.is_test as u64);
+        doc.add_u64(self.f.is_definition, seg.is_definition as u64);
+        if let Some(symbol) = &seg.symbol {
+            doc.add_text(self.f.symbol, symbol);
+            doc.add_text(self.f.symbol_folded, symbol.to_lowercase());
+        }
+        if let Some(owner) = &seg.owner {
+            if !owner.is_empty() {
+                doc.add_text(self.f.owner, owner);
+                doc.add_text(self.f.owner_folded, owner.to_lowercase());
+            }
+        }
+        if let Some(text) = &seg.doc {
+            doc.add_text(self.f.doc, text);
+        }
         self.writer
             .add_document(doc)
             .map(|_| ())
@@ -454,6 +538,13 @@ impl Engine {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+}
+
+fn recreate_dir(root: &Path) -> Result<(), String> {
+    if root.exists() {
+        std::fs::remove_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    }
+    std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))
 }
 
 fn open_repo(path: &Path) -> Result<gix::Repository, String> {
@@ -565,8 +656,8 @@ fn remove_old_file(
         return Ok(false);
     };
     match text::segments(path, &entry.oid.to_string(), &obj.data) {
-        Ok(segs) => {
-            stats.remove_file(obj.data.len(), segs.len());
+        Ok(file) => {
+            stats.remove_file(obj.data.len(), file.segments.len(), file.syntax_fallback);
             Ok(true)
         }
         Err(reason) => {
@@ -591,9 +682,9 @@ fn add_target_file(
         .find_object(entry.oid)
         .map_err(|e| format!("blob {}: {e}", entry.oid))?;
     match text::segments(path, &entry.oid.to_string(), &obj.data) {
-        Ok(mut segs) => {
-            stats.add_file(obj.data.len(), segs.len());
-            segments.append(&mut segs);
+        Ok(mut file) => {
+            stats.add_file(obj.data.len(), file.segments.len(), file.syntax_fallback);
+            segments.append(&mut file.segments);
         }
         Err(reason) => stats.skip(reason.as_str()),
     }
@@ -658,7 +749,16 @@ impl Snapshot {
 
     /// One Searcher serves filtering, matching and hit metadata for the whole query.
     pub fn search(&self, input: &QueryInput) -> Result<Vec<HitDoc>, String> {
-        if input.repos.is_empty() || input.tokens.is_empty() {
+        if input.repos.is_empty() {
+            return Ok(Vec::new());
+        }
+        let definition = match &input.matcher {
+            QueryMatcher::Definition(q) => Some(q),
+            QueryMatcher::Token { .. } => None,
+        };
+        if matches!(&input.matcher, QueryMatcher::Token { tokens } if tokens.is_empty())
+            || definition.is_some_and(|q| q.name_exact.is_empty())
+        {
             return Ok(Vec::new());
         }
         let mut subs: Vec<(Occur, Box<dyn Query>)> = Vec::new();
@@ -675,14 +775,67 @@ impl Snapshot {
                 IndexRecordOption::Basic,
             )),
         ));
-        for token in &input.tokens {
-            subs.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(self.f.tokens, token),
-                    IndexRecordOption::WithFreqsAndPositions,
-                )),
-            ));
+        match &input.matcher {
+            QueryMatcher::Token { tokens } => {
+                for token in tokens {
+                    subs.push((
+                        Occur::Must,
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(self.f.tokens, token),
+                            IndexRecordOption::WithFreqsAndPositions,
+                        )),
+                    ));
+                }
+            }
+            QueryMatcher::Definition(q) => {
+                subs.push((
+                    Occur::Must,
+                    Box::new(TermQuery::new(
+                        Term::from_field_u64(self.f.is_definition, 1),
+                        IndexRecordOption::Basic,
+                    )),
+                ));
+                subs.push((
+                    Occur::Must,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(self.f.symbol_folded, &q.name_folded),
+                        IndexRecordOption::WithFreqsAndPositions,
+                    )),
+                ));
+                if let Some(owner_folded) = &q.owner_folded {
+                    subs.push((
+                        Occur::Must,
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(self.f.owner_folded, owner_folded),
+                            IndexRecordOption::WithFreqsAndPositions,
+                        )),
+                    ));
+                }
+                // Exact-case terms are optional boosts, so folded matches still run; the
+                // post-sort below puts exact matches first deterministically.
+                subs.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(self.f.symbol, &q.name_exact),
+                            IndexRecordOption::WithFreqsAndPositions,
+                        )),
+                        10.0,
+                    )),
+                ));
+                if let Some(owner_exact) = &q.owner_exact {
+                    subs.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            Box::new(TermQuery::new(
+                                Term::from_field_text(self.f.owner, owner_exact),
+                                IndexRecordOption::WithFreqsAndPositions,
+                            )),
+                            10.0,
+                        )),
+                    ));
+                }
+            }
         }
         if let Some(lang) = &input.lang {
             subs.push((
@@ -726,18 +879,29 @@ impl Snapshot {
                 .get_first(self.f.end_line)
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as u32;
+            let stored_symbol = text_of(&doc, self.f.symbol);
+            let stored_owner = text_of(&doc, self.f.owner);
+            let exact = definition.is_some_and(|q| {
+                stored_symbol.as_deref() == Some(q.name_exact.as_str())
+                    && q.owner_exact
+                        .as_deref()
+                        .is_none_or(|owner| stored_owner.as_deref() == Some(owner))
+            });
             hits.push(HitDoc {
                 repo: text_of(&doc, self.f.repo).unwrap_or_default(),
                 path: text_of(&doc, self.f.path).unwrap_or_default(),
                 start_line,
                 end_line,
                 lang: text_of(&doc, self.f.lang).unwrap_or_default(),
-                symbol: text_of(&doc, self.f.symbol),
+                // Token hits keep the lexical symbol contract (null); definitions expose names.
+                symbol: definition.and(stored_symbol),
                 snippet: text_of(&doc, self.f.snippet).unwrap_or_default(),
                 score,
+                exact,
             });
         }
         hits.sort_by(|a, b| {
+            let by_exact = b.exact.cmp(&a.exact);
             // Treat floating-point noise between otherwise equal scores as a tie so ordering
             // falls back to canonical URL, path and start line as the contract requires.
             let by_score = if (b.score - a.score).abs() <= 1e-6 {
@@ -745,7 +909,8 @@ impl Snapshot {
             } else {
                 b.score.total_cmp(&a.score)
             };
-            by_score
+            by_exact
+                .then(by_score)
                 .then_with(|| a.repo.cmp(&b.repo))
                 .then_with(|| a.path.cmp(&b.path))
                 .then_with(|| a.start_line.cmp(&b.start_line))

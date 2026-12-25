@@ -51,7 +51,7 @@ fn every_primitive_exports_a_response_schema() {
 }
 
 #[test]
-fn search_request_schema_is_strict_and_declares_only_token_mode() {
+fn search_request_schema_is_strict_and_declares_implemented_modes() {
     let s = schemars::schema_for!(SearchRequest).to_value();
     assert_eq!(s["type"], json!("object"));
     assert_eq!(s["additionalProperties"], json!(false));
@@ -63,14 +63,22 @@ fn search_request_schema_is_strict_and_declares_only_token_mode() {
             "missing {field}: {text}"
         );
     }
-    assert!(text.contains("\"token\""), "{text}");
+    for implemented in ["token", "definition"] {
+        assert!(
+            text.contains(&format!("\"{implemented}\"")),
+            "implemented mode missing: {text}"
+        );
+    }
     for unimplemented in ["words", "auto", "literal"] {
         assert!(
             !text.contains(&format!("\"{unimplemented}\"")),
             "unimplemented mode declared: {text}"
         );
     }
-    assert_eq!(SearchMode::ALL, &[SearchMode::Token]);
+    assert_eq!(
+        SearchMode::ALL,
+        &[SearchMode::Token, SearchMode::Definition]
+    );
     assert_eq!(SearchMode::default_mode().name(), "token");
 }
 
@@ -99,10 +107,12 @@ fn search_response_schema_and_nullable_symbol() {
     }
     for value in [
         "token",
+        "definition",
         "ready",
         "partial",
         "not_ready",
         "context_budget_truncated",
+        "definition_coverage_incomplete",
     ] {
         assert!(
             text.contains(&format!("\"{value}\"")),

@@ -18,15 +18,17 @@ pub const SEARCH_SNIPPET_BUDGET: usize = 12_000;
 #[serde(rename_all = "snake_case")]
 pub enum SearchMode {
     Token,
+    Definition,
 }
 
 impl SearchMode {
     /// Modes this build implements and may advertise to clients.
-    pub const ALL: &'static [SearchMode] = &[SearchMode::Token];
+    pub const ALL: &'static [SearchMode] = &[SearchMode::Token, SearchMode::Definition];
 
     pub fn name(self) -> &'static str {
         match self {
             SearchMode::Token => "token",
+            SearchMode::Definition => "definition",
         }
     }
 
@@ -55,6 +57,7 @@ pub enum SearchCoverage {
 #[serde(rename_all = "snake_case")]
 pub enum SearchWarning {
     ContextBudgetTruncated,
+    DefinitionCoverageIncomplete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -1,13 +1,45 @@
-//! Text eligibility, full-line segmentation and full-word tokenisation (spec 检索规则).
+//! Text eligibility, syntax/line segmentation and full-word tokenisation (spec 检索规则).
 
 use std::collections::BTreeSet;
+use std::ops::Range;
+
+use crate::search::syntax;
 
 pub const MAX_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_LINE_CHARS: usize = 3200;
 pub const MAX_SEGMENT_LINES: usize = 80;
 pub const MAX_SEGMENT_CHARS: usize = 3200;
 /// Stored in every repo state document; a change forces whole-repo replacement.
-pub const RULES: &str = "token-v1";
+pub const RULES: &str = "definitions-v1";
+
+/// Anything that is not a plain identifier segment cannot name a definition owner.
+fn is_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_alphabetic() || first == '_') && chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Parses `name`, `Owner.name` or `Owner::name` into `(name, direct_owner)`.
+pub fn definition_query(query: &str) -> Option<(String, Option<String>)> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let normalized = query.replace("::", ".");
+    let parts: Vec<&str> = normalized.split('.').collect();
+    if parts.iter().any(|p| p.is_empty() || !is_identifier(p)) {
+        return None;
+    }
+    let name = parts.last()?.to_string();
+    let owner = if parts.len() >= 2 {
+        Some(parts[parts.len() - 2].to_string())
+    } else {
+        None
+    };
+    Some((name, owner))
+}
 
 /// Why one file produced no searchable segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,11 +73,139 @@ pub struct Segment {
     pub is_test: bool,
     pub tokens: Vec<String>,
     pub snippet: String,
+    /// Definition name and direct owner when this segment belongs to a definition range.
+    pub symbol: Option<String>,
+    pub owner: Option<String>,
+    /// Leading doc comment text carried by the definition's first segment.
+    pub doc: Option<String>,
+    /// True only for the first segment of an extracted definition.
+    pub is_definition: bool,
+}
+
+/// All searchable segments of one eligible file, plus whether part of its syntax was
+/// unreliable and therefore only lexically covered.
+#[derive(Debug)]
+pub struct FileSegments {
+    pub segments: Vec<Segment>,
+    pub syntax_fallback: bool,
+}
+
+struct Line {
+    start: usize,
+    end: usize,
+    chars: usize,
+}
+
+fn line_index(text: &str) -> Vec<Line> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let end = start + chunk.len();
+        out.push(Line {
+            start,
+            end,
+            chars: line_chars(chunk),
+        });
+        start = end;
+    }
+    out
+}
+
+/// Greedy full-line chunks within the 80-line and 3,200-character segment budgets.
+fn chunk_ranges(lines: &[Line], range: Range<usize>) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut first = range.start;
+    while first < range.end {
+        let mut last = first;
+        let mut chars = 0usize;
+        while last < range.end {
+            let n_lines = last - first + 1;
+            let line_chars = lines[last].chars;
+            if n_lines > MAX_SEGMENT_LINES || chars + line_chars > MAX_SEGMENT_CHARS {
+                break;
+            }
+            chars += line_chars;
+            last += 1;
+        }
+        if last == first {
+            last = first + 1;
+        }
+        out.push((first, last));
+        first = last;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_line_segments(
+    out: &mut Vec<Segment>,
+    text: &str,
+    lines: &[Line],
+    range: Range<usize>,
+    path: &str,
+    blob_oid: &str,
+    lang: &'static str,
+    is_test: bool,
+) {
+    for (first, last) in chunk_ranges(lines, range) {
+        let snippet = &text[lines[first].start..lines[last - 1].end];
+        out.push(Segment {
+            path: path.to_owned(),
+            blob_oid: blob_oid.to_owned(),
+            start_line: first as u32 + 1,
+            end_line: last as u32,
+            lang,
+            is_test,
+            tokens: unique_tokens(snippet),
+            snippet: snippet.to_owned(),
+            symbol: None,
+            owner: None,
+            doc: None,
+            is_definition: false,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_definition_segments(
+    out: &mut Vec<Segment>,
+    text: &str,
+    lines: &[Line],
+    range: Range<usize>,
+    definition: &syntax::Definition,
+    path: &str,
+    blob_oid: &str,
+    lang: &'static str,
+    path_is_test: bool,
+) {
+    for (index, (first, last)) in chunk_ranges(lines, range).into_iter().enumerate() {
+        let snippet = &text[lines[first].start..lines[last - 1].end];
+        let is_first = index == 0;
+        out.push(Segment {
+            path: path.to_owned(),
+            blob_oid: blob_oid.to_owned(),
+            start_line: first as u32 + 1,
+            end_line: last as u32,
+            lang,
+            is_test: path_is_test || definition.is_test,
+            tokens: unique_tokens(snippet),
+            snippet: snippet.to_owned(),
+            symbol: Some(definition.name.clone()),
+            owner: definition.owner.clone(),
+            doc: if is_first {
+                definition.doc.clone()
+            } else {
+                None
+            },
+            is_definition: is_first,
+        });
+    }
 }
 
 /// Splits a file into segments of at most 80 lines and 3,200 characters, preserving line
-/// endings and line numbers. Excluded files return the recorded reason.
-pub fn segments(path: &str, blob_oid: &str, data: &[u8]) -> Result<Vec<Segment>, Skip> {
+/// endings and line numbers. Extracted definitions use syntax/line ranges and the remaining
+/// lines are filled lexically. Excluded files return the recorded reason.
+pub fn segments(path: &str, blob_oid: &str, data: &[u8]) -> Result<FileSegments, Skip> {
     if path.is_empty() || path.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(Skip::UnreadablePath);
     }
@@ -58,47 +218,70 @@ pub fn segments(path: &str, blob_oid: &str, data: &[u8]) -> Result<Vec<Segment>,
     let Ok(text) = std::str::from_utf8(data) else {
         return Err(Skip::NonUtf8);
     };
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    if lines.iter().any(|l| line_chars(l) > MAX_LINE_CHARS) {
+    let lines = line_index(text);
+    if lines.iter().any(|l| l.chars > MAX_LINE_CHARS) {
         return Err(Skip::LongLine);
     }
     let lang = detect_lang(path);
-    let is_test = is_test_path(path);
-    let mut out = Vec::new();
-    let mut start = 1usize;
-    let mut buf = String::new();
-    let mut n_lines = 0usize;
-    let mut n_chars = 0usize;
-    let flush = |start: usize, n_lines: usize, buf: &str, out: &mut Vec<Segment>| {
-        if n_lines == 0 {
-            return;
-        }
-        out.push(Segment {
-            path: path.to_owned(),
-            blob_oid: blob_oid.to_owned(),
-            start_line: start as u32,
-            end_line: (start + n_lines - 1) as u32,
-            lang,
-            is_test,
-            tokens: unique_tokens(buf),
-            snippet: buf.to_owned(),
-        });
-    };
-    for (i, line) in lines.iter().enumerate() {
-        let chars = line_chars(line);
-        if n_lines > 0 && (n_lines + 1 > MAX_SEGMENT_LINES || n_chars + chars > MAX_SEGMENT_CHARS) {
-            flush(start, n_lines, &buf, &mut out);
-            start = i + 1;
-            buf.clear();
-            n_lines = 0;
-            n_chars = 0;
-        }
-        buf.push_str(line);
-        n_lines += 1;
-        n_chars += chars;
+    let path_is_test = is_test_path(path);
+    let mut syntax_fallback = false;
+    let mut definitions = Vec::new();
+    if let Some(extraction) = syntax::extract(lang, text) {
+        syntax_fallback = extraction.unreliable;
+        definitions = extraction.definitions;
     }
-    flush(start, n_lines, &buf, &mut out);
-    Ok(out)
+    definitions.sort_by_key(|d| (d.start_line, d.end_line, d.start_byte));
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for definition in definitions {
+        let start = (definition.start_line as usize).saturating_sub(1);
+        let end = (definition.end_line as usize).saturating_sub(1);
+        if start >= lines.len() || end >= lines.len() || start > end {
+            continue;
+        }
+        if start < cursor {
+            // Full-line segments cannot represent partially overlapping definitions without
+            // guessing; keep the earlier range and mark definition coverage incomplete.
+            syntax_fallback = true;
+            continue;
+        }
+        push_line_segments(
+            &mut out,
+            text,
+            &lines,
+            cursor..start,
+            path,
+            blob_oid,
+            lang,
+            path_is_test,
+        );
+        push_definition_segments(
+            &mut out,
+            text,
+            &lines,
+            start..end + 1,
+            &definition,
+            path,
+            blob_oid,
+            lang,
+            path_is_test,
+        );
+        cursor = end + 1;
+    }
+    push_line_segments(
+        &mut out,
+        text,
+        &lines,
+        cursor..lines.len(),
+        path,
+        blob_oid,
+        lang,
+        path_is_test,
+    );
+    Ok(FileSegments {
+        segments: out,
+        syntax_fallback,
+    })
 }
 
 fn line_chars(line: &str) -> usize {
@@ -209,7 +392,8 @@ mod tests {
         for i in 1..=81 {
             text.push_str(&format!("line {i} E_0042_00_07\n"));
         }
-        let segs = segments("a.txt", "oid", text.as_bytes()).unwrap();
+        let file = segments("a.txt", "oid", text.as_bytes()).unwrap();
+        let segs = file.segments;
         assert_eq!(segs.len(), 2);
         assert_eq!((segs[0].start_line, segs[0].end_line), (1, 80));
         assert_eq!((segs[1].start_line, segs[1].end_line), (81, 81));

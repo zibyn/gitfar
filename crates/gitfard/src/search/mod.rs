@@ -1,6 +1,7 @@
 //! Cross-repository search: shared server entry point, index publication and HTTP/MCP contract.
 
 mod index;
+mod syntax;
 mod text;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +25,7 @@ use crate::authz::{authorize, canonicalize};
 use crate::cache::{Readiness, RepoCache};
 use crate::config::{Config, ConfigHandle};
 use crate::http::TokenCtx;
-use index::{Engine, QueryInput, Snapshot};
+use index::{DefinitionQuery, Engine, QueryInput, QueryMatcher, Snapshot};
 
 /// Root of the persistent, independent index directory (`<cache_dir>/search`).
 pub fn index_root(cache_dir: &Path) -> PathBuf {
@@ -444,7 +445,7 @@ fn coverage_name(c: SearchCoverage) -> &'static str {
 }
 
 struct Prepared {
-    tokens: Vec<String>,
+    matcher: QueryMatcher,
     lang: Option<String>,
     path_prefix: Option<String>,
     prefer_tests: Option<bool>,
@@ -460,8 +461,23 @@ fn prepare(req: &SearchRequest) -> Result<Prepared, gitfar_proto::ErrorBody> {
     let lang = req.lang.as_ref().map(|l| l.trim().to_ascii_lowercase());
     // Default preference is implementation; callers may ask for tests.
     let prefer_tests = Some(matches!(req.prefer, Some(SearchPrefer::Tests)));
+    let matcher = match req.mode() {
+        SearchMode::Token => QueryMatcher::Token {
+            tokens: text::query_tokens(&req.query),
+        },
+        SearchMode::Definition => {
+            let (name, owner) =
+                text::definition_query(&req.query).unwrap_or_else(|| (String::new(), None));
+            QueryMatcher::Definition(DefinitionQuery {
+                name_folded: name.to_lowercase(),
+                name_exact: name,
+                owner_folded: owner.as_ref().map(|o| o.to_lowercase()),
+                owner_exact: owner,
+            })
+        }
+    };
     Ok(Prepared {
-        tokens: text::query_tokens(&req.query),
+        matcher,
         lang,
         path_prefix,
         prefer_tests,
@@ -588,12 +604,16 @@ fn search_snapshot(
 ) -> Result<SearchResponse, String> {
     let mut usable: BTreeMap<String, String> = BTreeMap::new();
     let mut lagging = false;
+    let mut definition_incomplete = false;
     for item in items {
         let Some(st) = snap.state(&item.url)? else {
             continue;
         };
         if st.rules != text::RULES || !index::commit_readable(&item.path, &st.commit) {
             continue;
+        }
+        if st.syntax_fallback_files() > 0 {
+            definition_incomplete = true;
         }
         let current = match index::local_head(&item.path) {
             Ok(head) => {
@@ -616,10 +636,13 @@ fn search_snapshot(
     };
     let mut hits = Vec::new();
     let mut warnings = Vec::new();
+    if route == SearchMode::Definition && !usable.is_empty() && definition_incomplete {
+        warnings.push(SearchWarning::DefinitionCoverageIncomplete);
+    }
     if !usable.is_empty() {
         let docs = snap.search(&QueryInput {
             repos: usable.keys().cloned().collect(),
-            tokens: prepared.tokens.clone(),
+            matcher: prepared.matcher.clone(),
             lang: prepared.lang.clone(),
             path_prefix: prepared.path_prefix.clone(),
             prefer_tests: prepared.prefer_tests,

@@ -184,6 +184,12 @@ impl Fixture {
     /// Drops the current `RepoCache` and opens a fresh one over the same cache directory and
     /// persisted search index, waiting briefly for background tasks to release the dir lock.
     pub async fn reopen_cache(self) -> Fixture {
+        self.reopen_cache_after(|_| {}).await
+    }
+
+    /// Like [`Fixture::reopen_cache`], but runs `mutate` on the cache directory while the old
+    /// cache and its search writer are closed (used to inspect or alter persisted index state).
+    pub async fn reopen_cache_after(self, mutate: impl FnOnce(&Path)) -> Fixture {
         let base = format!("file://{}/up/", self.tmp.path().display());
         let Fixture {
             tmp,
@@ -197,6 +203,7 @@ impl Fixture {
             git_bin,
         } = self;
         drop(cache);
+        mutate(&cache_dir);
         for _ in 0..500 {
             if let Ok(cache) = RepoCache::open(config.clone()) {
                 return Fixture {
